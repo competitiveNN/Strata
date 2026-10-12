@@ -1,0 +1,586 @@
+[strata] 2026-10-08 17:13:57 engine started: /work/strata-src/sycl/serve/strata-sycl.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp /work/Strata-data/mtp/rt --max-context 32768 --kv q4_0 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --layer-split 18
+time="2026-10-08T17:13:58Z" level=error msg="[graphdriver] prior storage driver overlay failed: 'overlay' is not supported over overlayfs, a mount_program is required: backing file system is unsupported for this graph driver"
+Error: configure storage: 'overlay' is not supported over overlayfs, a mount_program is required: backing file system is unsupported for this graph driver
+[strata] 2026-10-08 17:15:43 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp /work/Strata-data/mtp/rt --max-context 32768 --kv q4_0 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --layer-split 18
+strata generate: PCIe probe: 10.6 GB/s host->device (best of 10.6 9.8 7.2 10.3) -> pcie_frac 0.29 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.5 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata mtp: draft layer loaded, 824 MiB of VRAM (experts 675, dense 111), files read in 0.31 s (2541 MiB/s)
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 1.64 GiB free, 300 MiB reserved (+73 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 213 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 393 MiB at 32768 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 73 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: layer split, stage 2: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:21:09 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp /work/Strata-data/mtp/rt --max-context 16384 --kv q4_0 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 10.8 GB/s host->device (best of 10.3 10.8 10.8 10.3) -> pcie_frac 0.30 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata mtp: draft layer loaded, 807 MiB of VRAM (experts 675, dense 111), files read in 0.29 s (2719 MiB/s)
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 1.79 GiB free, 300 MiB reserved (+73 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 61 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 257 MiB at 16384 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 73 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:27:12 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp /work/Strata-data/mtp/rt --max-context 8192 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 11.2 GB/s host->device (best of 11.2 11.1 11.2 11.2) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata mtp: draft layer loaded, 809 MiB of VRAM (experts 675, dense 111), files read in 0.27 s (2910 MiB/s)
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 1.72 GiB free, 300 MiB reserved (+73 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 135 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 327 MiB at 8192 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 73 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:30:20 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp /work/Strata-data/mtp/rt --max-context 4096 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 11.1 GB/s host->device (best of 11.1 10.8 11.1 10.7) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata mtp: draft layer loaded, 799 MiB of VRAM (experts 675, dense 111), files read in 0.30 s (2600 MiB/s)
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 0.88 GiB free, 300 MiB reserved (+73 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 1000 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 224 MiB at 4096 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 73 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: a 2048-token chunk's prompt buffers need 906 MiB on CUDA0, 896 MiB free: 512-token chunks
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:34:31 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp /work/Strata-data/mtp/rt --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 11.2 GB/s host->device (best of 10.8 11.2 10.8 11.2) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata mtp: draft layer loaded, 794 MiB of VRAM (experts 675, dense 111), files read in 0.27 s (2949 MiB/s)
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 0.93 GiB free, 300 MiB reserved (+73 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 944 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 172 MiB at 2048 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 73 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: a 2048-token chunk's prompt buffers need 906 MiB on CUDA0, 952 MiB free: 512-token chunks
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:36:35 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-profile /work/strata-src/data/expert-profile.bin --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 11.2 GB/s host->device (best of 11.2 10.9 11.2 10.8) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 1.71 GiB free, 300 MiB reserved (+0 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 72 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 172 MiB at 2048 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 0 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:39:47 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 11.3 GB/s host->device (best of 10.8 11.3 10.7 11.2) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache auto: 1.71 GiB free, 300 MiB reserved (+0 MiB for the draft head) -> 0 slots
+strata generate: no VRAM is left for the expert cache: it needs at least 1 slots (2 MiB), about 71 MiB more than this card has free. To make room: a smaller --max-context (the session, mostly its KV cache, takes 172 MiB at 2048 tokens), --kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes 0 MiB now), images on the CPU, or close other programs that use the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:42:24 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300
+strata generate: PCIe probe: 10.9 GB/s host->device (best of 10.5 10.9 10.7 10.9) -> pcie_frac 0.30 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 500 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 compulsory-miss (fills with whatever the run routes first).
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 27328 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:43:39 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.5 GB/s host->device (best of 11.5 10.9 11.3 10.8) -> pcie_frac 0.32 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (8.23 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (8227 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 27249 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: a 2048-token chunk's prompt buffers need 906 MiB on CUDA0, 1115 MiB free: 1024-token chunks
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 517 MiB of VRAM free with everything loaded
+[strata] 2026-10-08 17:46:29 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.1 GB/s host->device (best of 10.0 11.1 11.0 10.9) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: profile fill: 0.00 GiB in 0.0 s (0.00 GB/s, pipelined)
+strata generate: pre-filled 0 of 0 slots from the profile in 0.0 s (0 MB/s); slot 0 verified
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata serve: verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with --expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, images on the CPU)
+[strata] 2026-10-08 17:48:31 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.3 GB/s host->device (best of 11.2 11.0 11.3 11.1) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.5 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 370 slots, 0.61 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 0.61 GiB in 0.1 s (6.68 GB/s, pipelined)
+strata generate: pre-filled 370 of 370 slots from the profile in 0.1 s (6679 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 20801 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 370 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 1045 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 17:53:06 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.0 GB/s host->device (best of 10.8 11.0 10.8 10.8) -> pcie_frac 0.30 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.5 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.3 s (4.40 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.3 s (4395 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19154 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 617 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 17:54:11 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.2 GB/s host->device (best of 10.7 11.0 11.2 10.9) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.5 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.3 s (4.44 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.3 s (4443 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19154 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 615 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 18:05:20 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.8 GB/s host->device (best of 11.4 10.9 11.1 11.8) -> pcie_frac 0.33 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.5 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.3 s (4.40 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.3 s (4401 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 34014 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 4736 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 18:08:09 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.8 GB/s host->device (best of 11.4 9.9 11.8 11.0) -> pcie_frac 0.32 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (9.86 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (9864 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 34246 MiB (they stay on the SSD)
+strata generate: REFUSED: 23920 experts are neither in VRAM nor mirrored; with STRATA_VERIFY_NO_HOST the device plan cannot run them and generation would lack a safe host fallback - raise STRATA_MIRROR_MIB or the free RAM, or lower --max-context
+[strata] 2026-10-08 18:13:39 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 12.1 GB/s host->device (best of 12.1 11.3 11.8 11.7) -> pcie_frac 0.33 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (9.54 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (9539 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: REFUSED: 23920 experts are neither in VRAM nor mirrored; with STRATA_VERIFY_NO_HOST the device plan cannot run them and generation would lack a safe host fallback - raise STRATA_MIRROR_MIB or the free RAM, or lower --max-context
+[strata] 2026-10-08 18:15:51 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --stream-experts --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 11.3 GB/s host->device (best of 11.2 7.0 10.5 11.3) -> pcie_frac 0.31 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (9.93 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (9928 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 39815 MiB (they stay on the SSD)
+strata generate: REFUSED: 23920 experts are neither in VRAM nor mirrored; with STRATA_VERIFY_NO_HOST the device plan cannot run them and generation would lack a safe host fallback - raise STRATA_MIRROR_MIB or the free RAM, or lower --max-context
+[strata] 2026-10-08 18:23:25 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin
+strata generate: PCIe probe: 12.4 GB/s host->device (best of 10.9 11.4 11.0 12.4) -> pcie_frac 0.34 (default 0.55)
+strata generate: xe driver without --stream-experts: the GPU faults on pageable host memory, so --pcie-frac defaults to 0 here (the CPU computes the experts outside VRAM). Use --stream-experts, as setup configures it, to let the GPU read a pinned mirror
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+[strata] 2026-10-08 18:46:19 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin --stream-experts
+strata generate: PCIe probe: 12.4 GB/s host->device (best of 11.6 11.9 12.4 12.3) -> pcie_frac 0.34 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.5 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.3 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (10.04 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (10037 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: REFUSED: 23920 experts are neither in VRAM nor mirrored; with STRATA_VERIFY_NO_HOST the device plan cannot run them and generation would lack a safe host fallback - raise STRATA_MIRROR_MIB or the free RAM, or lower --max-context
+[strata] 2026-10-08 18:48:02 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin --stream-experts
+strata generate: PCIe probe: 12.4 GB/s host->device (best of 12.2 11.3 11.9 12.4) -> pcie_frac 0.34 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.3 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (10.07 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (10070 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 5704 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 18:51:34 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin --stream-experts
+strata generate: PCIe probe: 13.0 GB/s host->device (best of 10.4 13.0 11.4 11.4) -> pcie_frac 0.36 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.3 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (9.96 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (9956 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 5704 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 18:53:07 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin --stream-experts
+strata generate: PCIe probe: 12.2 GB/s host->device (best of 11.5 11.9 11.5 12.2) -> pcie_frac 0.34 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.3 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (9.96 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (9961 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 5704 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 19:00:23 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin --stream-experts
+strata generate: PCIe probe: 12.8 GB/s host->device (best of 12.0 12.0 12.8 12.6) -> pcie_frac 0.35 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.3 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (9.99 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (9995 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 5704 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)
+[strata] 2026-10-08 19:10:40 engine started: /work/strata-src/sycl/serve/strata-sycl-direct.sh --serve --pack /work/Strata-data/packs/swift-iq2_xs --native /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ple-gguf /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --expert-cache 500 --prefill auto --spec 4 --spec-min-p 0.5 --max-context 2048 --pool-workers 13 --vram-reserve-mib 300 --expert-profile /work/strata-src/data/expert-profile.bin --stream-experts
+strata generate: PCIe probe: 13.1 GB/s host->device (best of 10.9 11.2 11.5 13.1) -> pcie_frac 0.36 (default 0.55)
+strata generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
+strata generate: native pack: /work/Strata-data/packs/swift-iq2_xs experts (largest blob 2.33 MB), token embedding IQ3_S in mapped host memory (260 MiB, 0.1 s)
+strata generate: 1466 MiB of weights loaded from /work/Strata-data/packs/swift-iq2_xs in 0.3 s (302 canonical tensors skipped: served natively)
+strata generate: 300 native projection matrices, 1781.11 MiB of weights, in 0.4 s
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile /work/strata-src/data/expert-profile.bin: 24576 ranked pairs, built for 24576 slots
+strata generate: PLE on, table 320001536 rows of /work/models/swift-iq3_xxs/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+strata generate: experimental native Q5_K head, 437043200 bytes, in 0.1 s
+strata generate: GPU 0: Intel(R) Arc(TM) B580 Graphics, compute capability 20.1
+strata generate: experts streamed from the GGUF on demand (--stream-experts): no host arena; every expert must fit the VRAM cache
+strata generate: 13 pool workers on logical processors 2,1,3,4,5,6,7,8,9,10,11,12,13, the host thread on 0 (draining too) (--host-core first)
+strata generate: expert cache 656 slots, 1.08 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: profile fill: 1.08 GiB in 0.1 s (10.09 GB/s, pipelined)
+strata generate: pre-filled 656 of 656 slots from the profile in 0.1 s (10086 MB/s); slot 0 verified
+strata generate: mirroring the experts missing from VRAM: mirror: no pinned host memory for 19998 MiB (they stay on the SSD)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 13 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.41)
+strata generate: token graph hit path: 656 resident experts, decided on the device
+strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)
+strata verify: window up to 6 tokens, 69.2 MiB of device buffers
+strata serve: 5704 MiB of VRAM free with everything loaded
+strata verify: captured the 6-token window (upload no error, sync no error)

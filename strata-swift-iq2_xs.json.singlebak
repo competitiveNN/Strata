@@ -1,0 +1,41 @@
+{
+ "exe": "/work/strata-src/sycl/serve/strata-sycl-direct.sh",
+ "args": [
+  "--pack",
+  "/work/Strata-data/packs/swift-iq2_xs",
+  "--native",
+  "/gguf/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+  "--ple-gguf",
+  "/gguf/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+  "--expert-cache",
+  "500",
+  "--prefill",
+  "auto",
+  "--spec",
+  "4",
+  "--spec-min-p",
+  "0.5",
+  "--max-context",
+  "2048",
+  "--pool-workers",
+  "13",
+  "--vram-reserve-mib",
+  "300",
+  "--expert-profile",
+  "/work/strata-src/data/expert-profile.bin"
+ ],
+ "cwd": "/work/strata-src",
+ "tokenizer": "/work/Strata-data/packs/swift-iq2_xs/tokenizer",
+ "model_name": "swift-1.5-iq2_xs",
+ "log": "/work/strata-src/strata-swift-iq2_xs.log",
+ "port": 8081,
+ "backend": "sycl",
+ "gpu": 0,
+ "gpus_asked": true,
+ "draft_vocab": "en",
+ "env": {
+  "STRATA_VERIFY_NO_HOST": "0",
+  "STRATA_VERIFY_DEVICE_PLAN": "1",
+  "STRATA_MIRROR_MIB": "20000"
+ }
+}
