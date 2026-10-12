@@ -4773,7 +4773,13 @@ int main(int argc, char **argv) try {
         // #1054, #1440: with a layer split the mirror holds only the first GPU's layers. The pinned memory belongs to
         // this GPU's context, and the later stages' caches do not exist yet (every later-stage expert would count as a
         // miss: 20 GiB of RAM for experts the other card then holds, or one 39 GiB pinned allocation that fails).
-        const int64_t mirror_end = multi_gpu && !split_at.empty() ? split_at[0] : g.n_layers;
+        // #1054/#1440 restricted this to the first GPU's layers, reasoning that the later stages' caches do not exist
+        // yet at this point and every later-stage expert would count as a miss. That is true of the *count* but not of
+        // the consequence: it left the later stages' misses with no pinned copy, so the pool computed them on the CPU
+        // (the slow path) instead of handing the GPU a device alias. The mirror is built before the stage caches are
+        // filled, so it is a superset of what any stage ends up holding; an expert a stage's cache does hold is still a
+        // hit there and never reaches the mirror table. Mirror everything: the pool's `pinned()` test decides per expert.
+        const int64_t mirror_end = g.n_layers;
         std::vector<std::pair<int64_t, int64_t>> miss;
         for (const auto& pr : profile)   // the profile's order: the most-routed misses first, if the cap is reached
             if (pr.first < mirror_end && xcache.slot_of(pr.first, pr.second) == strata::core::kNotResident)

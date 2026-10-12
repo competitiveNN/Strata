@@ -1728,8 +1728,16 @@ bool Verifier::capture(int T, std::string &err) try {
     // stepped mode: the doorbell window as segments; the all-resident (zero-doorbell) graph has no serves and is
     // captured whole below, its one host flag raised before launch (run)
     if (g_stepped && !ar_on() && std::getenv("STRATA_VERIFY_EAGER") == nullptr) return capture_segments(T, err);
+    // #871: the doorbell graph (exec_nr_[T]) is wanted when the stage is NOT all-resident, i.e. when !ar_on().
+    // Key on ar_on() (= all_resident_ && !ar_off_), not on ar_off_ alone: refresh_ar() returns early when
+    // !all_resident_ (it cannot see whether any expert is out of VRAM until the residency table exists), so
+    // ar_off_ stays false whenever the stage is not all-resident.  Keying on ar_off_ then routes the doorbell
+    // graph into exec_[T] (the all-resident slot), and at decode time the cache fills in, ar_on() becomes true,
+    // run() takes the all-resident fast path (raises flag 1, skips the per-layer loop) and replays the doorbell
+    // graph's wait_flag_ge kernels on flags nobody raises -> the ~3 s periodic stall (host frozen at layer step
+    // 1, the GPU rings seq=6).  A cached doorbell graph is only right while the stage is still not all-resident.
     dpct::experimental::command_graph_exec_ptr &exec_t =
-        ar_off_ ? exec_nr_[T] : exec_[T];
+        !ar_on() ? exec_nr_[T] : exec_[T];
     if (exec_t != nullptr) return true;
     if (std::getenv("STRATA_VERIFY_EAGER") != nullptr) return true;   // SYCL port: no graph, run() replays the body
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
@@ -1997,6 +2005,33 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
+    // #871: the doorbell graph (exec_nr_[T]) was captured while some expert of [lb_, le_) was out of VRAM, so every
+    // layer's post() runs wait_flag_ge(m_flagA_/m_flagB_/m_flag_) and the host's run() loop serves them.  If the
+    // residency table is whole again now, ar_on() is true and capture() below would pick exec_[T] instead - but
+    // exec_[T] may also be the doorbell graph from an earlier window when the stage was never all-resident, and the
+    // all-resident path (stepped_ar / ar_on() && !test_stall) raises flag 1 before launch and skips the per-layer
+    // loop.  The GPU then runs the doorbell graph's wait_flag_ge kernels on flags nobody raises and spins forever
+    // (the ~3 s periodic stall: the host never enters the per-layer loop, the GPU rings seq=6).  A cached doorbell
+    // graph is only right while the stage is still not all-resident: drop it when it is, so the all-resident graph
+    // (or a fresh doorbell capture) is used.  Same for the batch key's top bit (capture_batch's bkey()).
+    if (ar_on() && exec_nr_[T] != nullptr) {
+        delete exec_nr_[T];
+        exec_nr_[T] = nullptr;
+        if (std::getenv("STRATA_VERIFY_DEBUG") != nullptr)
+            std::fprintf(stderr, "verify dbg: the %d-token doorbell graph was captured while not all-resident; the "
+                                 "stage is all-resident again, dropping it\n", T);
+    }
+    // the symmetric case: the all-resident graph (exec_[T]) was captured while the stage was NOT all-resident
+    // (refresh_ar() could not see it, so ar_off_ was false and capture() stored the doorbell graph there).  With
+    // the stage all-resident now, ar_on() is true and run() takes the all-resident fast path; drop it so capture()
+    // re-runs and produces the zero-doorbell graph.
+    if (ar_on() && exec_[T] != nullptr) {
+        delete exec_[T];
+        exec_[T] = nullptr;
+        if (std::getenv("STRATA_VERIFY_DEBUG") != nullptr)
+            std::fprintf(stderr, "verify dbg: the %d-token all-resident graph was captured while not all-resident; "
+                                 "the stage is all-resident again, dropping it\n", T);
+    }
     if (!capture(T, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
@@ -2145,7 +2180,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     } else {
         le = (std::getenv("STRATA_VERIFY_EAGER") != nullptr)
                  ? (record_window(T, cs_, err) ? 0 : 1)   // SYCL port: eager replay of the window body
-                 : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(ar_off_ ? exec_nr_[T] : exec_[T])));
+                 // #871: match capture()'s routing - the doorbell graph is in exec_nr_[T] when the stage is NOT
+    // all-resident, i.e. when !ar_on() (see the comment at capture()).  ar_off_ alone is not the key:
+    // refresh_ar() leaves it false whenever !all_resident_, so keying on it here would dereference
+    // exec_[T] (the all-resident slot, nullptr at warm-up) and crash.
+    : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(!ar_on() ? exec_nr_[T] : exec_[T])));
     }
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
