@@ -809,26 +809,29 @@ class StrataEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         line = None
-        for line in proc.stdout:
-            # checked before batch routing: a fatal line is never a slot's own
-            if line.startswith(FATAL_PREFIXES):
-                # release_gpu_waits invalidates the verifier, even if the native
-                # process stays alive and prints DONE afterwards.
-                if self.proc is proc:
-                    self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
-                    self.ended = True
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                break                           # publish EOF, never the trailing DONE
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
-                try:
-                    slot_q[int(line.split()[1])].put(line)
-                    continue
-                except (IndexError, ValueError):
-                    pass
-            lines.put(line)
+        try:
+            for line in proc.stdout:
+                # checked before batch routing: a fatal line is never a slot's own
+                if line.startswith(FATAL_PREFIXES):
+                    # release_gpu_waits invalidates the verifier, even if the native
+                    # process stays alive and prints DONE afterwards.
+                    if self.proc is proc:
+                        self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
+                        self.ended = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break                           # publish EOF, never the trailing DONE
+                if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+                    try:
+                        slot_q[int(line.split()[1])].put(line)
+                        continue
+                    except (IndexError, ValueError):
+                        pass
+                lines.put(line)
+        except (OSError, ValueError):                  # the pipe closed under us: the engine went away mid-read
+            pass
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
@@ -960,8 +963,11 @@ class StrataEngine:
         with the engine's reason (e.g. it was not started with --vram-elastic), EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):                       # the pipe is gone: the engine died
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         deadline = time.time() + timeout
         while True:
             try:
@@ -1061,7 +1067,7 @@ class StrataEngine:
             with self.wlock:
                 self.proc.stdin.write(text + "\n")
                 self.proc.stdin.flush()
-        except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
+        except (OSError, AttributeError, ValueError):       # the pipe is gone (or a restart's close() took the process):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
     def _control(self, cancel, on_token, stop_when=None):
@@ -1709,7 +1715,7 @@ class StrataEngine:
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died (not the client)
+        except (OSError, ValueError):                       # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
@@ -1883,7 +1889,7 @@ class StrataEngine:
         try:
             self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()

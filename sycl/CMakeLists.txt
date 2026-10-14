@@ -80,8 +80,7 @@ list(APPEND _sycl_flags -fsycl-default-sub-group-size=32)
 # split the first launch in the prompt path (the embedding gather) paid 245 ms for the image it shared (2026-09-30).
 list(APPEND _sycl_link -fsycl-device-code-split=per_kernel)
 list(APPEND _sycl_flags -fsycl-device-code-split=per_kernel)
-add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${_sycl_flags}>" -fp-model=precise -Wno-unused-parameter
-                    -Wno-unused-variable -Wno-deprecated-declarations)
+# Do NOT use global add_compile_options - it leaks into ggml dependency. Apply per-target below.
 add_link_options(${_sycl_link})
 
 # --- source resolution: the migrated copy when there is one, the original otherwise -------------------------------
@@ -196,6 +195,8 @@ strata_resolve(_core src/core/device.cu src/core/pinned.cu src/platform/memory.c
                      src/core/weights.cpp src/core/layout.cpp)
 add_library(strata_core STATIC ${_core})
 target_link_libraries(strata_core PUBLIC strata_includes)
+target_compile_options(strata_core PRIVATE ${_sycl_flags} -fp-model=precise
+    -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
 # zeMemAllocHost for the host memory a kernel polls (include/strata/sycl_queue.hpp, host_malloc_polled): only when libze-dev's header is there
 find_library(STRATA_ZE_LOADER ze_loader)
 if(STRATA_ZE_LOADER)
@@ -216,6 +217,8 @@ list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_att
 add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
+target_compile_options(strata_kernels PRIVATE ${_sycl_flags} -fp-model=precise
+    -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
 
 strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
                        src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
@@ -228,30 +231,35 @@ add_library(strata_engine STATIC ${_engine} ${CMAKE_CURRENT_SOURCE_DIR}/src/core
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp)   # 0.1.43: a queue on the copy engine
 target_include_directories(strata_engine PRIVATE ${STRATA_ROOT}/src/core)   # conversation_checked.hpp (#include "...")
 target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu)
+target_compile_options(strata_engine PRIVATE ${_sycl_flags} -fp-model=precise
+    -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
 
 # cuBLAS -> oneMKL through dpct::blas (needs the MKL SYCL BLAS domain)
 strata_resolve(_prefill src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
 add_library(strata_prefill STATIC ${_prefill}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_fused_stub.cpp   # upstream's fused int8 kernels: not built here
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_moe.dp.cpp)      # A770 port: grouped XMX expert GEMM
-target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
+target_compile_options(strata_prefill PUBLIC -qmkl=sequential ${_sycl_flags} -fp-model=precise)
 target_link_options(strata_prefill PUBLIC -qmkl=sequential)
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
 strata_resolve(_main src/program/generate.cpp)
 add_executable(strata ${_main})
 target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
+target_compile_options(strata PRIVATE ${_sycl_flags} -fp-model=precise
+    -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 option(STRATA_SYCL_PARITY "Build the kernel parity tests" ON)
 if(STRATA_SYCL_PARITY)
   enable_testing()
-  foreach(p IN ITEMS dequant_s2 s2_gemv shared_expert gr gdn s2_gemv_q8 sampler rope quantize_act router_top10
+  foreach(p IN ITEMS dequant_s2 s2_gemv shared_expert gr gdn s2_gemv_q8 sampler rope quantize_act router_top10 verify_kernels
                      s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 cvec)
     strata_resolve(_src src/kernels/${p}_parity.cpp)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)   # the oracle .inc fixtures
     target_link_libraries(${p}_parity PRIVATE strata_kernels)
+    target_compile_options(${p}_parity PRIVATE ${_sycl_flags} -fp-model=precise)
     add_test(NAME ${p}_parity COMMAND ${p}_parity --selftest)
   endforeach()
   # #1795: iq_parity and ple_parity are registered as the top-level CMakeLists.txt does, not by the loop above
@@ -261,6 +269,7 @@ if(STRATA_SYCL_PARITY)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)
     target_link_libraries(${p}_parity PRIVATE strata_kernels)
+    target_compile_options(${p}_parity PRIVATE ${_sycl_flags} -fp-model=precise)
   endforeach()
   # iq: tools/iq_fixture.py writes the fixtures into the build tree (needs python3 with numpy; exit 3 = skip)
   set(_iq_python "")
@@ -326,6 +335,7 @@ if(STRATA_SYCL_PARITY)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)
     target_link_libraries(${p}_parity PRIVATE strata_kernels)
+    target_compile_options(${p}_parity PRIVATE ${_sycl_flags} -fp-model=precise)
     add_test(NAME ${p}_parity COMMAND ${p}_parity)
   endforeach()
   # not built here: qsa_topk_parity / qsa_topk_active_parity (the sm_90 thread-block-cluster QSA top-k has no SYCL

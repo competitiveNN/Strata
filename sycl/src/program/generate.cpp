@@ -673,7 +673,7 @@ struct Options {
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
     /// the PLE history (~118 MB of host RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
-    int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
+            int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     /// --serve SAVE: disk space a session file must leave free where it is written (MiB; 0 = no check)
@@ -7402,6 +7402,7 @@ int main(int argc, char **argv) try {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        bool nan_flush = false;   // #879: this request met non-finite logits; the next GEN restores from token 0
         std::vector<ConvCheckpoint> checks;
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
@@ -8520,7 +8521,12 @@ int main(int argc, char **argv) try {
                         stall_report(stderr, p.ticks.load() - ticks_at);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                         std::fflush(stderr);
-                        std::abort();
+// Not std::abort(): that leaves the server a core dump and an exit code the restart path
+                        // has to special-case (and a request mid-read got "I/O operation on closed file" while
+                        // the next engine was starting).  A process blocked in a kernel call on the GPU (the
+                        // 4 D-state threads this catches) cannot do anything but go away, so it goes away
+                        // cleanly: exit 1, the server reaps it and restarts on the next request.
+                        std::_Exit(1);
                     }
                 }).detach();
         }
@@ -9367,6 +9373,13 @@ int main(int argc, char **argv) try {
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;
+                    if (nan_flush) {   // #879: the file replaces the poisoned session; the parked ones go too
+                        nan_flush = false;
+                        const size_t n_parked = conversations.clear();
+                        std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
+                                             "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
+                                     n_parked == 1 ? "" : "s");
+                    }
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
                     if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
@@ -11260,6 +11273,23 @@ int main(int argc, char **argv) try {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                // #879: this request met a window whose head logits were not all finite (nonfinite_hit): it ends with
+                // DONE ... nonfinite, emitting none of that window's tokens.  The server drops the poisoned session and
+                // retries the request from token 0 on the next one.
+                bool nf_hit = false;
+                bool nan_flush = false;
+                auto nonfinite_hit = [&](const strata::core::Verifier& v, const char* what) -> bool {
+                    const int row = v.nonfinite_row();
+                    if (row < 0) return false;
+                    std::fprintf(stderr, "strata serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
+                                         "tokens are not emitted, the request ends (DONE nonfinite) and the next request reads "
+                                         "its prompt from token 0\n", what, (long long) v.nonfinite_pos(), row);
+                    std::fflush(stderr);
+                    nf_hit = true;
+                    nan_flush = true;
+                    return true;
+                };
+                bool nf = nonfinite_hit(ver, "decode");
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
                 draft_offered += T - 1;
@@ -11330,6 +11360,7 @@ int main(int argc, char **argv) try {
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
+                if (nf_hit) { finish = "nonfinite"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
             }
@@ -12486,6 +12517,21 @@ int main(int argc, char **argv) try {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+            // #879: the verifier's nonfinite kernel (run during commit) flagged this window's head logits
+            // as not all finite.  The sampled token and any drafts derived from it are not emitted: generation
+            // ends and the valid tokens collected so far are the result.
+            bool nf_hit = false;
+            auto nonfinite_hit = [&](const strata::core::Verifier& v, const char* what) -> bool {
+                const int row = v.nonfinite_row();
+                if (row < 0) return false;
+                std::fprintf(stderr, "strata generate: non-finite logits (#879) in a %s window at position %lld (row %d): "
+                                     "its tokens are not emitted and generation ends\n", what,
+                                     (long long) v.nonfinite_pos(), row);
+                std::fflush(stderr);
+                nf_hit = true;
+                return true;
+            };
+            (void) nonfinite_hit(ver, "decode");
             ++rounds;
             drafts_total += T - 1;
             drafts_ok += a;
@@ -12493,7 +12539,7 @@ int main(int argc, char **argv) try {
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
-            for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
+            for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos && !nf_hit; ++i) {
                 produced.push_back(outv[(size_t) i]);
                 if (sfx_on) sfx.append(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
@@ -12504,6 +12550,13 @@ int main(int argc, char **argv) try {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 if (!ver.wait_commit(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                break;
+            }
+            if (nf_hit) {
+                if (adapt_thr.joinable()) adapt_thr.join();
+                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::fprintf(stderr, "strata generate: DONE nonfinite at position %lld after %lld valid tokens\n",
+                             (long long) p, (long long) produced.size());
                 break;
             }
             const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||

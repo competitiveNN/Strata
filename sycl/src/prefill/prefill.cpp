@@ -30,6 +30,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/core/verify.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -4674,8 +4675,18 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     return true;
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
+  // One catch for the whole prompt path, so a SYCL failure anywhere in it lands here - not only the
+  // GDN_HASH block above, which only runs with STRATA_STATE_HASH_GDN set (never in serving).  The usual
+  // cause on a layer split is the GPU going away (level_zero 20, UR_RESULT_ERROR_DEVICE_LOST).  It is
+  // not recoverable in this process, but it must not leave the verifier's spin kernels spinning: #267 -
+  // a kernel that outlives the process keeps the device "lost" for the engine the server starts next, so
+  // every restart would die the same way.  Raise the wait flags first, say so on stdout (the server reads
+  // it), and end with a plain exit 1: the server reaps that and restarts the engine on the next request.
+std::fprintf(stderr, "strata prefill: SYCL exception (%s) at %s line %d - releasing the GPU waits, the "
+                       "engine ends and the server starts it again\n", exc.what(), __FILE__, __LINE__);
+  strata::core::release_gpu_waits(stderr);
+  std::fflush(stderr);
+  std::fflush(stdout);
   std::exit(1);
 }
 

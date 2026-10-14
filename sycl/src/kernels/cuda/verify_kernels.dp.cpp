@@ -27,11 +27,6 @@
 #define STRATA_PLAN_LOCAL 1   // 0: the original one-thread plan kernel (A/B)
 #endif
 namespace strata::kernels {
-namespace {
-
-constexpr int S = 128;          // GDN state size
-constexpr int RG = 4;
-constexpr int RPG = S / RG;
 
 void check(const char* what) {
     /*
@@ -47,7 +42,11 @@ void check(const char* what) {
     */
 }
 
-// `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
+namespace {
+
+constexpr int S = 128;          // GDN state size
+constexpr int RG = 4;
+constexpr int RPG = S / RG;
 __dpct_inline__ void gdn_conv_l2_multi_kernel(float *hist,
                                               const float *__restrict__ qkv,
                                               const float *__restrict__ w,
@@ -1010,6 +1009,43 @@ __dpct_inline__ void force_token_kernel(int32_t *tok, const int32_t *force,
 }
 
 }  // namespace
+
+// #879 guard: flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t (n floats a row) holds a NaN or an
+// infinity, else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between windows), so
+// `flags` can be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
+void logits_nonfinite_kernel(const float *__restrict__ logits, int n, int per_block,
+                                             uint32_t *flags) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int row = (int) item_ct1.get_group(1);
+    const int b = (int) item_ct1.get_group(2);
+    const float *l = logits + (size_t) row * n;
+    const int lo = b * per_block, hi = sycl::min(n, lo + per_block);
+    int bad = 0;
+    for (int v = lo + (int) item_ct1.get_local_id(2); v < hi; v += (int) item_ct1.get_local_range(2))
+        bad |= (sycl::bit_cast<uint32_t>(l[v]) & 0x7f800000u) == 0x7f800000u;
+    // the block is one work-group (256 threads in dim 2): OR every thread's result over the group with a
+    // barrier tree (no group-function extension needed).
+    for (int off = (int) item_ct1.get_local_range(2) / 2; off > 0; off >>= 1) {
+        if ((int) item_ct1.get_local_id(2) < off)
+            bad |= dpct::experimental::shift_sub_group_left(
+                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), bad, (unsigned) off);
+        sycl::group_barrier(item_ct1.get_group());
+    }
+    if ((int) item_ct1.get_local_id(2) == 0) flags[(size_t) row * strata::kernels::kNonfiniteBlocks + b] = bad ? 1u : 0u;
+}
+void logits_nonfinite_rows(const float *logits, int n_rows, int n, uint32_t *flags,
+                           void *stream) __attribute__((used)) {
+    if (n_rows <= 0 || n <= 0) return;
+    const int per_block = (n + strata::kernels::kNonfiniteBlocks - 1) / strata::kernels::kNonfiniteBlocks;
+    sycl::queue &q = *strata::q_of(stream);
+    q.submit([&](sycl::handler &h) {
+        h.parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(256, (size_t) n_rows, (size_t) strata::kernels::kNonfiniteBlocks),
+                              sycl::range<3>(256, 1, 1)),
+            [=](sycl::nd_item<3> it) { logits_nonfinite_kernel(logits, n, per_block, flags); });
+    });
+    check("logits_nonfinite_rows");
+}
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     if (cap <= 0) return;
