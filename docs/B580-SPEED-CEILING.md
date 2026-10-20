@@ -177,21 +177,29 @@ from token 0, instead of a poisoned reply.
   `2248`). On a 12 GB card the borrow is 1351 slots (2.38 GiB) on one card and
   1728 + 1666 slots on the split.
 
-## Post-rebase (engine 0.1.46.2): auto split is over-conservative; pin K=27 (2026-10-20)
+## Post-rebase (engine 0.1.46.2): the one "regression" was the desktop's VRAM, not the rebase (2026-10-20/21)
 
-**What changed.** Rebasing onto upstream `cbfd5b9` made the split auto's CUDA0 "free before its session carve" headroom estimate drop ~1 GiB (6.75 → 5.78 GiB), so auto picked **K=26** (CUDA0 3302 slots, layers 0-25) instead of pre-rebase's **K=27** (3969 slots, layers 0-26). Steady decode fell from the pre-rebase golden warm-tail (~37 tok/s) to ~35 tok/s (auto K=26).
+**What looked like a regression.** The first boot after the `cbfd5b9` rebase placed **K=26** (3302 slots, layers 0-25) where every pre-rebase boot that morning had placed **K=27** (3969 slots, layers 0-26), printing "5.78 GiB free before its session carve" against the earlier 6.75 GiB. Steady decode moved from ~37 to ~35 tok/s.
 
-**That is not a real VRAM loss.** Pinning `--layer-split 27` post-rebase fits with margin: CUDA0 actually sees ~6.80 GiB free and holds 6.29 GiB of experts (4347 slots) — the search's 5.78 GiB estimate was stale/over-conservative, not a capacity limit. CUDA1 is unaffected (its weights load after the search).
+**It was not the rebase.** With `STRATA_SPLIT_DEBUG` printing the raw `get_memory_info` readings, the same engine on the same card reads **7.777 GiB free, 4.152 GiB used** on CUDA0 and places K=27 with **3996 slots** — more than pre-rebase ever had. At 17:41 the used VRAM on CUDA0 measured 5.15 GiB: the ~1 GiB was the desktop's (chromium's) mappings on the shared card, not the engine's estimate. Nothing in the rebase range allocates on a SYCL card before the split search: `cbfd5b9`'s own diff is AMD iGPU UMA defaults and a Windows DLL folder, and the `generate.cpp` changes it carries are HIP queue priming, APR/Hadamard packs, iGPU/NVIDIA defaults, io-prefetch defaults and the pin budget (each verified by reading the `477ac13c..cbfd5b9` diff; `src/core/expert_cache.cpp` is untouched).
 
-**Run-to-run noise is ~3 tok/s**, larger than the "regression": two nominally-identical pre-rebase K=27 runs measured warm-tails of 33.8 (tp2-base) vs 37.2 (tp2-guard). So no single n=8 battery can establish a regression; the config change is what matters.
+**Why one reading moved the split for the whole session.** The search sizes the caches once, from a single `get_memory_info`; a momentary dip at that instant re-splits the session and costs it the cache for its life. `stage_room` (`sycl/src/program/generate.cpp`) now samples the free VRAM **3 times, 250 ms apart, and takes the median** (`STRATA_SPLIT_SAMPLES=N` overrides the count, 1 = the old single reading). Measured on the quiet card: `7.777 7.777 7.777 -> 7.777` GiB; the split, the slots and the batteries below are unchanged by the sampling.
 
-**Recommended TP2 config post-rebase:** `strata-swift-iq3_xxs-2gpu-k27v512.json` = the default config plus `--layer-split 27` and `--vram-reserve-mib 512`. Measured cold n=8 battery on 2x Arc B580 12 GB, `--max-context 131072`, `--kv int8`, `--spec 4`, MTP on, thinking off, `STRATA_VERIFY_NO_HOST=0`:
+**The pin is no longer needed.** Auto with `--vram-reserve-mib 512` and no `--layer-split` produces the same placement as the pin: **K=27, 4347 slots (6.29 GiB), 161 per layer over layers 0-26** — and holds MORE of the profile (7556 of 24576 pairs, ~96.4% of the routed mass, against the pinned run's 6927) because the search weighs every boundary instead of one fixed one.
 
-| Config | split | warm-tail (r6-8) | peak | hit rate | PCIe traffic | garbled |
+Cold n=8 batteries, 2x Arc B580 12 GB, `--max-context 131072`, `--kv int8`, `--spec 4`, MTP on, `STRATA_VERIFY_NO_HOST=0`:
+
+| Config | split | warm-tail (r6-8) | peak | hit rate | PCIe | garbled |
 |---|---|---|---|---|---|---|
-| pre-rebase golden (tp2-guard, K=27 auto) | K=27 | ~37.2 | 38.3 | 87-91% | ~1% | 0/8 |
-| rebased default, K=26 auto | K=26 | ~35.5 | 35.8 | ~87% | ~1.8% | 0/8 |
+| pre-rebase base (tp2-base, auto, res 1024) | K=27 | ~33.8 | 35.4 | — | — | 0/8 |
+| pre-rebase golden (tp2-guard, auto, res 1024) | K=27 | ~37.2 | 38.3 | 87-91% | ~1% | 0/8 |
+| rebased default, auto, res 1024 — desktop busy | K=26 | ~35.5 | 35.8 | ~87% | ~1.8% | 0/8 |
 | rebased pinned K=26 + res 512 (k26v512) | K=26 | ~36.7 | 38.9 | 89-91% | ~1.0-1.2% | 0/8 |
-| **rebased pinned K=27 + res 512 (k27v512)** | **K=27** | **37.2** | **38.1** | **87-91%** | **0.9-1.1%** | **0/8** |
+| rebased auto K=27, res 1024, quiet card (auto27) | K=27 | ~29.6 cold / ~34.1 warm | 36.5 | 85-88% | ~2% | 0/8 |
+| **rebased pinned K=27 + res 512 (k27v512)** | K=27 | **~37.2** | 38.1 | 87-91% | ~1% | 0/8 |
+| **rebased AUTO K=27 + res 512 (autov512)** | K=27 | **~36.2** | 36.7 | — | — | 0/8 |
+| **rebased AUTO K=27 + res 512 + median sampling (autov512b)** | K=27 | **~35.6** | 37.9 | — | — | 0/8 |
 
-k27v512 ties the best pre-rebase run (37.2), uses a bigger CUDA0 cache than pre-rebase (4347 vs 3969 slots), and emits clean output. **Pin `--layer-split 27` post-rebase; do not trust the auto split after this rebase.** Only source/docs changes commit (configs matching `strata-*.json` are gitignored).
+The run-to-run spread is ±3 tok/s, larger than any difference between the pinned K=27 (37.2) and the auto K=27 runs (35.6-36.2): they are the same split with the same 4347-slot cache, and no single n=8 battery separates them.
+
+**Recommended TP2 config post-rebase:** `strata-swift-iq3_xxs-2gpu-autov512.json` — the default config with `--vram-reserve-mib 512` and **no pin**; the split places K=27 by itself whenever the card is quiet, and the median sampling keeps a momentary desktop dip from moving it. `strata-swift-iq3_xxs-2gpu-k27v512.json` (the pin + 512) stays equivalent and is the one to use on a card the desktop takes persistently. Only source/docs changes commit (configs matching `strata-*.json` are gitignored). Diagnostics: `STRATA_SPLIT_DEBUG=1` prints the samples, the raw free/used and every reserve term; the MTP line now names the card it loaded on.

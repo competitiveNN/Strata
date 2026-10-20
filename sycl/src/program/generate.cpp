@@ -3599,7 +3599,26 @@ int main(int argc, char **argv) try {
         try {
     const strata::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
-        dpct::get_current_device().get_memory_info(fb, tb);   // #423 (tmking01): dpct dropped cudaMemGetInfo here
+        // The search sizes the caches once, for the whole session, from ONE reading of the free VRAM.  On a card the
+        // desktop shares that reading can catch a momentary dip - 2026-10-20 (2x Arc B580): the desktop held ~1 GiB
+        // on CUDA0 at one boot, the split lost a layer (K=26 instead of K=27) and the cache 690 slots, and the next
+        // boot on the quiet card placed K=27 with the same code.  Sample a few times and take the median: a one-sample
+        // dip no longer re-splits the whole session, while a persistent caller (one that holds the VRAM for longer
+        // than the samples) still shrinks the cache, as it must.
+        const char* samp_env = std::getenv("STRATA_SPLIT_SAMPLES");
+        int nsamp = search ? (samp_env ? std::max(1, std::atoi(samp_env)) : 3) : 1;
+        std::vector<size_t> samples;
+        for (int s = 0; s < nsamp; ++s) {
+            if (s) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            dpct::get_current_device().get_memory_info(fb, tb);
+            samples.push_back(fb);
+        }
+        if (nsamp > 2) { std::sort(samples.begin(), samples.end()); fb = samples[(size_t) nsamp / 2]; }
+        if (std::getenv("STRATA_SPLIT_DEBUG") && nsamp > 1) {
+            std::fprintf(stderr, "strata generate: split samples: CUDA%d %s", dev, search ? "search" : "later");
+            for (size_t s : samples) std::fprintf(stderr, " %.3f", (double) s / 1073741824.0);
+            std::fprintf(stderr, " GiB -> median %.3f GiB\n", (double) fb / 1073741824.0);
+        }
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
         for device information which may not be supported by all compilers or
@@ -3611,6 +3630,15 @@ int main(int argc, char **argv) try {
             later && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
         const int64_t reserve = (base_reserve + pf + (later ? kWindowMib : kPipeSnapMib) +
                                  kPipeWindowMib + (drafter ? kDrafterMib : 0)) << 20;
+        if (std::getenv("STRATA_SPLIT_DEBUG")) {
+            std::fprintf(stderr, "strata generate: split room: CUDA%d %s free=%.3f GiB used=%.3f GiB total=%.3f GiB "
+                                 "reserve=%lld MiB (base=%lld pf=%lld win=%lld pipe=%lld drafter=%lld)\n",
+                         dev, search ? "search" : "later", (double) fb / 1073741824.0,
+                         (double) (tb > fb ? tb - fb : 0) / 1073741824.0, (double) tb / 1073741824.0,
+                         (long long) (reserve >> 20), (long long) base_reserve, (long long) pf,
+                         (long long) (later ? kWindowMib : kPipeSnapMib), (long long) kPipeWindowMib,
+                         (long long) (drafter ? kDrafterMib : 0));
+        }
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     }
     catch (sycl::exception const &exc) {
