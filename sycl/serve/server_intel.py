@@ -326,8 +326,10 @@ def install_gpu_choice():
     GPU variables, so this runs last and the card asked for at start wins over the selector setup wrote."""
     child_env = S.child_env
 
-    def child_env_intel(cfg: dict) -> dict:
-        env = child_env(cfg)
+    def child_env_intel(cfg: dict, **kw) -> dict:   # **kw forwards the server's own child_env keywords
+                                                      # (offline=, ...): the wrapper adds the Intel selector, the
+                                                      # server's contract is upstream's and its keywords grow.
+        env = child_env(cfg, **kw)
         if str(cfg.get("backend") or "").strip().lower() != "sycl":
             return env
         gpus = S.gpu_list(cfg)
