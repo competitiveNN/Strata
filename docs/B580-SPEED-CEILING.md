@@ -176,3 +176,22 @@ from token 0, instead of a poisoned reply.
   keeps the experts resident at a long context (`generate.cpp:2212-2228`,
   `2248`). On a 12 GB card the borrow is 1351 slots (2.38 GiB) on one card and
   1728 + 1666 slots on the split.
+
+## Post-rebase (engine 0.1.46.2): auto split is over-conservative; pin K=27 (2026-10-20)
+
+**What changed.** Rebasing onto upstream `cbfd5b9` made the split auto's CUDA0 "free before its session carve" headroom estimate drop ~1 GiB (6.75 → 5.78 GiB), so auto picked **K=26** (CUDA0 3302 slots, layers 0-25) instead of pre-rebase's **K=27** (3969 slots, layers 0-26). Steady decode fell from the pre-rebase golden warm-tail (~37 tok/s) to ~35 tok/s (auto K=26).
+
+**That is not a real VRAM loss.** Pinning `--layer-split 27` post-rebase fits with margin: CUDA0 actually sees ~6.80 GiB free and holds 6.29 GiB of experts (4347 slots) — the search's 5.78 GiB estimate was stale/over-conservative, not a capacity limit. CUDA1 is unaffected (its weights load after the search).
+
+**Run-to-run noise is ~3 tok/s**, larger than the "regression": two nominally-identical pre-rebase K=27 runs measured warm-tails of 33.8 (tp2-base) vs 37.2 (tp2-guard). So no single n=8 battery can establish a regression; the config change is what matters.
+
+**Recommended TP2 config post-rebase:** `strata-swift-iq3_xxs-2gpu-k27v512.json` = the default config plus `--layer-split 27` and `--vram-reserve-mib 512`. Measured cold n=8 battery on 2x Arc B580 12 GB, `--max-context 131072`, `--kv int8`, `--spec 4`, MTP on, thinking off, `STRATA_VERIFY_NO_HOST=0`:
+
+| Config | split | warm-tail (r6-8) | peak | hit rate | PCIe traffic | garbled |
+|---|---|---|---|---|---|---|
+| pre-rebase golden (tp2-guard, K=27 auto) | K=27 | ~37.2 | 38.3 | 87-91% | ~1% | 0/8 |
+| rebased default, K=26 auto | K=26 | ~35.5 | 35.8 | ~87% | ~1.8% | 0/8 |
+| rebased pinned K=26 + res 512 (k26v512) | K=26 | ~36.7 | 38.9 | 89-91% | ~1.0-1.2% | 0/8 |
+| **rebased pinned K=27 + res 512 (k27v512)** | **K=27** | **37.2** | **38.1** | **87-91%** | **0.9-1.1%** | **0/8** |
+
+k27v512 ties the best pre-rebase run (37.2), uses a bigger CUDA0 cache than pre-rebase (4347 vs 3969 slots), and emits clean output. **Pin `--layer-split 27` post-rebase; do not trust the auto split after this rebase.** Only source/docs changes commit (configs matching `strata-*.json` are gitignored).
