@@ -404,6 +404,9 @@ if(STRATA_SYCL_PARITY)
   target_link_libraries(sycl_payload_pairs PRIVATE strata_kernels)
   add_test(NAME sycl_payload_pairs COMMAND sycl_payload_pairs)
   set_tests_properties(sycl_payload_pairs PROPERTIES ENVIRONMENT "STRATA_SYCL_A770_FAST=1;STRATA_DOORBELL_CHECK=1")   # opt-in paths; publish_res copies x only with the check
+  add_executable(sycl_expert_cache_range ${CMAKE_CURRENT_SOURCE_DIR}/probe/expert_cache_range.cpp)
+  target_link_libraries(sycl_expert_cache_range PRIVATE strata_engine)   # #539: the expert cache's layer range
+  add_test(NAME sycl_expert_cache_range COMMAND sycl_expert_cache_range)
   add_executable(xmx_gemm_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xmx_gemm_bench.cpp)   # XMX quantized GEMM vs dequant+oneMKL
   target_link_libraries(xmx_gemm_bench PRIVATE strata_kernels strata_prefill)   # -qmkl for the oneMKL reference
   add_executable(xmx_group_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xmx_group_parity.cpp)   # A770: fused grouped XMX

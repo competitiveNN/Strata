@@ -1570,6 +1570,45 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 }
 #endif
 
+namespace {
+// grid (rows, kNonfiniteBlocks): group (row, b) scans [b * per_block, +per_block) of its row and writes its own word.
+// The test is on the bits (exponent all ones), so a fast-math build cannot fold it away.  Every word is written on
+// every launch - nothing to clear between windows.
+__dpct_inline__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block,
+                                             uint32_t* __restrict__ flags) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int row = (int) item_ct1.get_group(1), b = (int) item_ct1.get_group(2);
+    const float* l = logits + (size_t) row * n;
+    const int lo = b * per_block, hi = sycl::min(n, lo + per_block);
+    uint32_t bad = 0;
+    for (int v = lo + (int) item_ct1.get_local_id(2); v < hi; v += (int) item_ct1.get_local_range(2))
+        bad |= (sycl::bit_cast<uint32_t>(l[v]) & 0x7f800000u) == 0x7f800000u ? 1u : 0u;
+    // one writer per work-group: the group's OR of its threads' results
+    const uint32_t any = sycl::reduce_over_group(item_ct1.get_group(), bad, sycl::plus<uint32_t>());
+    if (item_ct1.get_local_id(2) == 0) flags[row * kNonfiniteBlocks + b] = any ? 1u : 0u;
+}
+}  // namespace
+
+// #879 guard: flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t holds a NaN or an infinity.  Runs beside the
+// greedy pick in the window's graph, so the flags are readable after the sync the window already does.
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    const int per_block = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks;
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class logits_nonfinite_kernel_879guard>>(
+                sycl::nd_range<3>(
+                    sycl::range(1, (unsigned) n_rows, (unsigned) kNonfiniteBlocks) * sycl::range(1, 1, 256),
+                    sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    logits_nonfinite_kernel(logits, n, per_block, flags);
+                });
+    }
+    check("logits_nonfinite_rows");
+}
+
 bool multi_block_head_ops() {
 #if defined(__HIPCC__)
     return false;

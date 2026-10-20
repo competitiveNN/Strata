@@ -6039,6 +6039,14 @@ int main(int argc, char** argv) {
     // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
     // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
     // blobs, and the quota is however many copies of every layer fit in it.
+    // #539: THE QUOTA IS OVER THE STAGE'S OWN LAYERS.  On a layer split CUDA0 runs layers [0, split_at[0]) and
+    // the quota used to be computed over the WHOLE model, so CUDA0 reserved slots for the layers it never runs:
+    // measured on 2x Intel Arc B580 (Swift 1.5 IQ3_XXS, the split at layer 27), CUDA0's 3,504-slot cache had
+    // only 1,971 reachable slots and the quota was 73 per layer where its own 27 layers could have had 147 for
+    // the same VRAM.  CUDA0's own layers now get the whole budget.
+    const int64_t cu0_first = 0;
+    const int64_t cu0_last = multi_gpu ? split_at[0] : g.n_layers;
+    const int64_t cu0_layers = std::max<int64_t>(1, cu0_last - cu0_first);
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
@@ -6049,21 +6057,22 @@ int main(int argc, char** argv) {
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t l = cu0_first; l < cu0_last; ++l)
             sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l), slot_guard);
         int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
         if (q > g.n_expert) q = g.n_expert;
         if (q > 0) {
             per_layer_bytes = sum;
-            sized_slots.reserve((size_t) q * (size_t) g.n_layers);
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            sized_slots.reserve((size_t) q * (size_t) cu0_layers);
+            for (int64_t l = cu0_first; l < cu0_last; ++l) {
                 const int64_t b = (int64_t) lay.blob_bytes(l);
                 for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
             }
             o.expert_cache = (int) sized_slots.size();
             std::fprintf(stderr, "strata generate: per-layer slots use each layer's blob: %d uniform slots "
-                                 "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
+                                 "(%.2f GiB) -> %d slots, %lld per layer over layers %lld-%lld (%.2f GiB)\n",
                          asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
+                         (long long) cu0_first, (long long) (cu0_last - 1),
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
@@ -6131,7 +6140,8 @@ int main(int argc, char** argv) {
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
                 if (q <= 0) { o.expert_cache = 0; return false; }
-                for (int64_t l = 0; l < g.n_layers; ++l) {
+                // #539: the list is CUDA0's OWN layers, the ones its cache serves (the quota is over them too).
+                for (int64_t l = cu0_first; l < cu0_last; ++l) {
                     const int64_t b = (int64_t) lay.blob_bytes(l);
                     for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
                 }
@@ -6173,6 +6183,9 @@ int main(int argc, char** argv) {
                 --fake_fails;
                 err = "ExpertCache: cudaMalloc failed: out of memory (STRATA_TEST_CACHE_FAIL)";
             } else {
+                // #539: the cache serves THIS STAGE's layers, so its slots are laid out over that range and
+                // not over the whole model (the quota and the layout are the same range: see set_layer_range).
+                xcache.set_layer_range(cu0_first, cu0_layers);
                 ok = sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
@@ -6362,14 +6375,43 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
+        // #539: THE STAGE'S OWN QUOTA, OVER ITS OWN LAYERS.  The stage serves layers [lb, le) and its cache's
+        // slots are laid out over that range: every layer of the stage gets the same quota, and the quota is as
+        // large as the stage's own room allows.  The prefix this replaces filled the stage's hottest pairs
+        // first, which gave the hottest layers the most slots and could leave a cold layer of the stage with
+        // none - and a layer with no slots is served entirely over PCIe.  STRATA_STAGE_PER_LAYER=0 keeps the
+        // older fill (the stage's hottest pairs first, whatever layer they are in).
+        const bool stage_per_layer = [] {
+            const char* v = std::getenv("STRATA_STAGE_PER_LAYER");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         std::vector<int64_t> sized;
         int64_t used = 0;
-        for (const auto& pr : st.profile) {
-            const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard)
-                                          : (int64_t) lay.max_blob;
-            if (used + b > room) break;
-            used += b;
-            sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        int64_t stage_quota = 0;   // the slots per layer of the stage's own layers (#539)
+        if (stage_per_layer && st.le > st.lb) {
+            uint64_t sum = 0;
+            for (int64_t l = st.lb; l < st.le; ++l) {
+                const uint64_t b = native_pack ? (uint64_t) strata::core::ExpertCache::slot_stride(
+                                                     (int64_t) lay.blob_bytes(l), slot_guard)
+                                               : (uint64_t) lay.max_blob;
+                sum += b;
+            }
+            int64_t q = sum > 0 ? (int64_t) ((uint64_t) room / sum) : 0;
+            if (q > g.n_expert) q = g.n_expert;
+            stage_quota = q;
+            sized.reserve((size_t) q * (size_t) (st.le - st.lb));
+            for (int64_t l = st.lb; l < st.le; ++l) {
+                const int64_t b = native_pack ? (int64_t) lay.blob_bytes(l) : (int64_t) lay.max_blob;
+                for (int64_t s = 0; s < q; ++s) sized.push_back(b);
+            }
+        } else {
+            for (const auto& pr : st.profile) {
+                const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard)
+                                              : (int64_t) lay.max_blob;
+                if (used + b > room) break;
+                used += b;
+                sized.push_back((int64_t) lay.blob_bytes(pr.first));
+            }
         }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
@@ -6377,6 +6419,9 @@ int main(int argc, char** argv) {
         bool stage_open = false;
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
         for (int attempt = 0; !sized.empty(); ++attempt) {
+            // #539: the cache serves the stage's own layers, so its slots are laid out over that range.
+            st.cache.set_layer_range(st.lb, st.le - st.lb);
+            st.cache.set_per_layer_admission(stage_per_layer);
             stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
                                      : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
             if (stage_open || attempt >= 3) break;
@@ -6394,10 +6439,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         int64_t filled = 0;
+        // #539: THE STAGE'S PROFILED PAIRS, TRACKED.  The stage walks ITS OWN profile (its layers' pairs, in the
+        // ranking's order, so within a layer that is the layer's own ranking) and admits them into the stage's
+        // own layers' quotas: a layer whose quota is full is skipped, not the whole fill.
         for (const auto& pr : st.profile) {
-            if (filled >= st.cache.slots()) break;
+            if (!stage_per_layer && filled >= st.cache.slots()) break;
             const int32_t slot = st.cache.admit(pr.first, pr.second);
-            if (slot == strata::core::kNotResident) break;
+            if (slot == strata::core::kNotResident) {
+                if (stage_per_layer) continue;   // this layer's quota is full; the next layers still have room
+                break;
+            }
             const uint8_t* b = srcp->blob_stable(pr.first, pr.second);
             if (b == nullptr || !st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
                 std::fprintf(stderr, "strata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
@@ -6413,10 +6464,17 @@ int main(int argc, char** argv) {
                          filled == 0 ? "nothing filled" : err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
-                             "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
-                     st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
-                     (long long) filled, st.profile.size());
+        if (stage_per_layer)
+            std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
+                                 "(%.2f GiB), %lld per layer over its %lld layers, %lld of its %zu profiled pairs; "
+                                 "slot 0 verified\n",
+                         st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
+                         (long long) stage_quota, (long long) (st.le - st.lb), (long long) filled, st.profile.size());
+        else
+            std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
+                                 "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
+                         st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
+                         (long long) filled, st.profile.size());
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));

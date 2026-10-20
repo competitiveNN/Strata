@@ -4554,6 +4554,14 @@ int main(int argc, char **argv) try {
     // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
     // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
     // blobs, and the quota is however many copies of every layer fit in it.
+    // #539: THE QUOTA IS OVER THE STAGE'S OWN LAYERS.  On a layer split CUDA0 runs layers [0, split_at[0]) and
+    // the quota used to be computed over the WHOLE model, so CUDA0 reserved slots for the layers it never runs:
+    // measured on 2x Intel Arc B580 (Swift 1.5 IQ3_XXS, the split at layer 27), CUDA0's 3,504-slot cache had
+    // only 1,971 reachable slots and the quota was 73 per layer where its own 27 layers could have had 147 for
+    // the same VRAM.  CUDA0's own layers now get the whole budget.
+    const int64_t cu0_first = 0;
+    const int64_t cu0_last = multi_gpu ? split_at[0] : g.n_layers;
+    const int64_t cu0_layers = std::max<int64_t>(1, cu0_last - cu0_first);
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
@@ -4570,21 +4578,22 @@ int main(int argc, char **argv) try {
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t l = cu0_first; l < cu0_last; ++l)
             sum += (lay.blob_bytes(l) + 255) / 256 * 256;
         int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
         if (q > g.n_expert) q = g.n_expert;
         if (q > 0) {
             per_layer_bytes = sum;
-            sized_slots.reserve((size_t) q * (size_t) g.n_layers);
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            sized_slots.reserve((size_t) q * (size_t) cu0_layers);
+            for (int64_t l = cu0_first; l < cu0_last; ++l) {
                 const int64_t b = (int64_t) lay.blob_bytes(l);
                 for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
             }
             o.expert_cache = (int) sized_slots.size();
             std::fprintf(stderr, "strata generate: per-layer slots use each layer's blob: %d uniform slots "
-                                 "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
+                                 "(%.2f GiB) -> %d slots, %lld per layer over layers %lld-%lld (%.2f GiB)\n",
                          asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
+                         (long long) cu0_first, (long long) (cu0_last - 1),
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
@@ -4640,7 +4649,8 @@ int main(int argc, char **argv) try {
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
                 if (q <= 0) { o.expert_cache = 0; return false; }
-                for (int64_t l = 0; l < g.n_layers; ++l) {
+                // #539: the list is CUDA0's OWN layers, the ones its cache serves (the quota is over them too).
+                for (int64_t l = cu0_first; l < cu0_last; ++l) {
                     const int64_t b = (int64_t) lay.blob_bytes(l);
                     for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
                 }
@@ -4681,6 +4691,9 @@ int main(int argc, char **argv) try {
                 --fake_fails;
                 err = "ExpertCache: cudaMalloc failed: out of memory (STRATA_TEST_CACHE_FAIL)";
             } else {
+                // #539: the cache serves THIS STAGE's layers, so its slots are laid out over that range and
+                // not over the whole model (the quota and the layout are the same range: see set_layer_range).
+                xcache.set_layer_range(cu0_first, cu0_layers);
                 ok = sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
@@ -5025,6 +5038,12 @@ int main(int argc, char **argv) try {
         }
     }
 
+    // #539: THE STAGE'S CACHE IS FILLED FROM ITS OWN LAYERS' PROFILED PAIRS, WITH A QUOTA PER LAYER.
+    // STRATA_STAGE_PER_LAYER=0 keeps the older fill (the stage's hottest pairs first, whatever layer they are in).
+    const bool stage_per_layer = [] {
+        const char* v = std::getenv("STRATA_STAGE_PER_LAYER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     for (auto& stp : stages) {
         GpuStage& st = *stp;
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -5045,17 +5064,42 @@ int main(int argc, char **argv) try {
         }
         std::vector<int64_t> sized;
         int64_t used = 0;
-        for (const auto& pr : st.profile) {
-            const int64_t b = native_pack ? ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256 : (int64_t) lay.max_blob;
-            if (used + b > room) break;
-            used += b;
-            sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        int64_t stage_quota = 0;   // the slots per layer of the stage's own layers (#539)
+        if (stage_per_layer && st.le > st.lb) {
+            // #539: THE STAGE'S OWN QUOTA, OVER ITS OWN LAYERS.  The stage serves layers [lb, le) and its
+            // cache's slots are laid out over that range: every layer of the stage gets the same quota, and the
+            // quota is as large as the stage's own room allows.  The prefix this replaces filled the stage's
+            // hottest pairs first, which gave the hottest layers the most slots and could leave a cold layer of
+            // the stage with none - and a layer with no slots is served entirely over PCIe.
+            uint64_t sum = 0;
+            for (int64_t l = st.lb; l < st.le; ++l) {
+                const uint64_t b = native_pack ? ((uint64_t) lay.blob_bytes(l) + 255) / 256 * 256 : (uint64_t) lay.max_blob;
+                sum += b;
+            }
+            int64_t q = sum > 0 ? (int64_t) ((uint64_t) room / sum) : 0;
+            if (q > g.n_expert) q = g.n_expert;
+            stage_quota = q;
+            sized.reserve((size_t) q * (size_t) (st.le - st.lb));
+            for (int64_t l = st.lb; l < st.le; ++l) {
+                const int64_t b = native_pack ? (int64_t) lay.blob_bytes(l) : (int64_t) lay.max_blob;
+                for (int64_t s = 0; s < q; ++s) sized.push_back(b);
+            }
+        } else {
+            for (const auto& pr : st.profile) {
+                const int64_t b = native_pack ? ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256 : (int64_t) lay.max_blob;
+                if (used + b > room) break;
+                used += b;
+                sized.push_back((int64_t) lay.blob_bytes(pr.first));
+            }
         }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.
         bool stage_open = false;
         for (int attempt = 0; !sized.empty(); ++attempt) {
+            // #539: the cache serves the stage's own layers, so its slots are laid out over that range.
+            st.cache.set_layer_range(st.lb, st.le - st.lb);
+            st.cache.set_per_layer_admission(stage_per_layer);
             stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
                                      : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
             if (stage_open || attempt >= 3) break;
@@ -5078,10 +5122,17 @@ int main(int argc, char **argv) try {
             return 1;
         }
         int64_t filled = 0;
+        // #539: THE STAGE'S PROFILED PAIRS, TRACKED.  The stage walks ITS OWN profile (its layers' pairs, in the
+        // ranking's order, so within a layer that is the layer's own ranking) and admits them into the stage's
+        // own layers' quotas: a layer whose quota is full is skipped, not the whole fill.
+        int64_t layers_with_slots = 0;
         for (const auto& pr : st.profile) {
-            if (filled >= st.cache.slots()) break;
+            if (!stage_per_layer && filled >= st.cache.slots()) break;
             const int32_t slot = st.cache.admit(pr.first, pr.second);
-            if (slot == strata::core::kNotResident) break;
+            if (slot == strata::core::kNotResident) {
+                if (stage_per_layer) continue;   // this layer's quota is full; the next layers still have room
+                break;
+            }
             const uint8_t* b = srcp->blob(pr.first, pr.second);
             if (b == nullptr || !st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
                 std::fprintf(stderr, "strata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
@@ -5090,6 +5141,11 @@ int main(int argc, char **argv) try {
             }
             ++filled;
         }
+        for (int64_t l = st.lb; l < st.le; ++l) {
+            int64_t lo = 0, hi = 0;
+            st.cache.layer_slot_range(l, lo, hi);
+            if (hi > lo) ++layers_with_slots;
+        }
         if (filled == 0 || !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                                  srcp->blob(st.profile[0].first, st.profile[0].second), err,
                                                  (int64_t) lay.blob_bytes(st.profile[0].first))) {
@@ -5097,10 +5153,18 @@ int main(int argc, char **argv) try {
                          filled == 0 ? "nothing filled" : err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
-                             "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
-                     st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
-                     (long long) filled, st.profile.size());
+        if (stage_per_layer)
+            std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
+                                 "(%.2f GiB), %lld per layer over its %lld layers, %lld of its %zu profiled pairs; "
+                                 "slot 0 verified\n",
+                         st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
+                         (long long) stage_quota, (long long) (st.le - st.lb), (long long) filled, st.profile.size());
+        else
+            std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
+                                 "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
+                         st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
+                         (long long) filled, st.profile.size());
+        (void)layers_with_slots;
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
@@ -5123,9 +5187,15 @@ int main(int argc, char **argv) try {
                                  "STRATA_VERIFY_NO_HOST\n", (long long) later_misses);
             refuse_exit(2);
         }
-        if (later_misses > 0)
+        if (later_misses > 0) {
             std::fprintf(stderr, "strata generate: layer split: %lld experts of the later stages are not in VRAM (served by the host)\n",
                          (long long) later_misses);
+            strata::spin_drafts_need_long_bound(true);   // spin_max: a stage waits on host-served experts; on B580 (xe)
+                                                         // the default 20,000-read spin expires and the card goes on
+                                                         // with missing experts - silent "!!!!" garbage (the TRACE_SEND
+                                                         // worst case).  2,000,000 reads (a few seconds) lets it finish,
+                                                         // and the #879 guard reports any window that still went bad.
+        }
     }
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
@@ -7769,6 +7839,21 @@ int main(int argc, char **argv) try {
         // mid-read reports as read, instead of the whole prompt
         int64_t pp_reached = 0;
         Clock::time_point pp_t0 = Clock::now();
+        // #879: this request met a window whose head logits were not all finite (nonfinite_hit): it ends with
+        // DONE ... nonfinite, emitting none of that window's tokens
+        bool nf_hit = false;
+        bool nan_flush = false;
+        auto nonfinite_hit = [&](const strata::core::Verifier& v, const char* what) -> bool {
+            const int row = v.nonfinite_row();
+            if (row < 0) return false;
+            std::fprintf(stderr, "strata serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
+                                 "tokens are not emitted, the request ends (DONE nonfinite) and the next request reads "
+                                 "its prompt from token 0\n", what, (long long) v.nonfinite_pos(), row);
+            std::fflush(stderr);
+            nf_hit = true;
+            nan_flush = true;
+            return true;
+        };
         auto imgs_below = [&](const std::vector<ImgKey>& all, int64_t L) {
             std::vector<ImgKey> v;
             for (const ImgKey& k : all) if (k.start < L) v.push_back(k);
@@ -10204,6 +10289,7 @@ int main(int argc, char **argv) try {
                         if (v.service(win_pool_fn, PSD[f0 & 1], e) < 0) return fail(e);
                         if (v.done(e)) {
                             if (!v.pl_finish(nullptr, e)) return fail(e);
+                            if (nonfinite_hit(v, "prompt")) return fail("non-finite logits (#879)");
                             ++f0;
                         } else if (!e.empty()) return fail(e);
                     }
@@ -10225,6 +10311,7 @@ int main(int argc, char **argv) try {
                         if (v.service(win_pool_fn, PSD[f1 & 1], e) < 0) return fail(e);
                         if (v.done(e)) {
                             if (!v.pl_finish(nullptr, e)) return fail(e);
+                            if (nonfinite_hit(v, "prompt")) return fail("non-finite logits (#879)");
                             const Win& w = wins[f1];
                             for (int t = 0; t < w.T; ++t) nx[(size_t) t] = (int32_t) cur[(size_t) (w.q + t + 1)];
                             if (!mtp.prefill(v.final_R(0), nx.data(), w.T, w.q, e, false)) return fail(e);
@@ -10273,6 +10360,10 @@ int main(int argc, char **argv) try {
                     drive.d.failed = false;
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                        return false;
+                    }
+                    if (nonfinite_hit(ver, "prompt")) {   // #879: its tokens are not emitted
+                        e = "non-finite logits (#879)";
                         return false;
                     }
                     // STRATA_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every
@@ -10546,6 +10637,20 @@ int main(int argc, char **argv) try {
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
+            nf_hit = false;
+            // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
+            // state, so nothing that may hold it is continued: the live session, every checkpoint and every parked
+            // conversation go, and this prompt is read from token 0
+            if (nan_flush) {
+                nan_flush = false;
+                const size_t n_checks = checks.size();
+                live_ok = false;
+                checks.clear();
+                const size_t n_parked = conversations.clear();
+                std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
+                                     "checkpoint%s and %zu parked conversation%s; reading this prompt from token 0\n",
+                             n_checks, n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s");
+            }
             tr("prompt start", n - 1);
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
@@ -10605,6 +10710,10 @@ int main(int argc, char **argv) try {
                                  win ? "windows" : "batched",
                                  std::chrono::duration<double, std::milli>(Clock::now() - tsp).count());
                     std::fflush(stderr);
+                }
+                if (!sp_ok && nf_hit) {   // #879: DONE nonfinite (the lent slots are refilled below)
+                    cancelled = true;
+                    break;
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
@@ -10718,7 +10827,7 @@ int main(int argc, char **argv) try {
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t offload0 = drive.d.offload_entries;   // #588
-            if (cancelled) finish = "cancel";
+            if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
             // Stage 0 (the first card) runs window K+1 while stage 1 verifies window K, on the guess that K is accepted
             // whole and that its bonus token is the drafter's.  The drafter, teacher-forced through K+1's drafts,
@@ -11280,8 +11389,9 @@ int main(int argc, char **argv) try {
                     ++rounds;
                     ++dec_windows;
                     dec_T += A.T;
+                    const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
-                    for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
+                    for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
                         strata::core::progress_beat();
                         ++produced_n;
@@ -11289,7 +11399,8 @@ int main(int argc, char **argv) try {
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
-                    if (eos) finish = "stop";
+                    if (nf) finish = "nonfinite";
+                    else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = eos || produced_n >= max_new || stop_req.load();
                     const bool on = B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
@@ -11589,6 +11700,10 @@ int main(int argc, char **argv) try {
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
+                    finish = "nonfinite";
+                    break;
+                }
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
@@ -11626,6 +11741,7 @@ int main(int argc, char **argv) try {
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
             }
+            if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
             static const bool state_hash = std::getenv("STRATA_STATE_HASH") != nullptr;
             if (state_hash && !cancelled && o.prompt_cache > 0) {   // every finished request, ckpt=0 too (parity gates)
                 // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and

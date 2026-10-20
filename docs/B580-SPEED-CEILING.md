@@ -5,8 +5,9 @@
 - The 60 tok/s reference in `docs/INTEL_ARC.md:22` is **2x Arc Pro B60 24 GB** (48 GB total, `8086:e211`), with **100% of experts resident** in VRAM on both cards. That is a different machine with more VRAM AND more compute.
 
 ## Model
-- Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO IQ3_XXS, 36 layers, 24576 MoE experts (128/layer), ~40 GB pack.
-- B580 holds ~26% of experts in VRAM (2023/24576 slots ≈ 3.32 GiB cache on 1 GPU). The 2x B60 held ~48 GB → 58-61 tok/s.
+- Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO IQ3_XXS, 48 layers, 24576 MoE experts (512 per layer), ~40 GB pack.
+  (The layer count is the profile's own: `data/expert-profile.bin` says `48` layers, `512` experts a layer.)
+- One B580 holds 2,112 of the 24,576 experts in VRAM with this config (`--expert-cache-per-layer`: 44 a layer over the 48 layers, 3.43 GiB, 48.9% hit rate measured). The 2x B60 held ~48 GB → 58-61 tok/s.
 - GGUF only ships IQ3_XXS (37.9 GB + 34.5 GB shards). No IQ2_XS/IQ1_M GGUF present.
 
 ## Blocked paths (confirmed by docs + source)
@@ -43,3 +44,135 @@ The B60 reference (58-61 tok/s) needs (a) 100% expert residency (48 GB VRAM) and
 
 ## Requirement (confounds all earlier slow measurements)
 - `enable_thinking:false` is REQUIRED in every request. With it on and max_tokens=130 the model thinks at 2.2 tok/s and never emits output. Config has `reasoning_budget_tokens: 4096`.
+
+## The context size decides whether one card or two is faster (2026-10-19/20)
+`--max-context` is the KV capacity, and the whole of it is in VRAM from the start
+(`generate.cpp:3232`, `3912`): the engine allocates `session_bytes(g, max_context, ...)`
+once, then hands out the cells. So a longer context leaves the card less room for
+experts, and the expert cache is what the decode speed is made of.
+
+Measured on 2x B580 12 GB, Swift-1.5 IQ3_XXS, `--kv int8`, `--expert-cache-per-layer`,
+`--spec 4`, MTP on, thinking off, decode tok/s:
+
+| `--max-context` | 1 GPU | 2 GPUs (layer split) | engine |
+|---|---|---|---|
+| 32768 | 36-46 | 29-31 | 0.1.44.1 |
+| 128000 | 25-32 | 28-38 | 0.1.45 |
+| 131072 | 20-25 | 30-32 | 0.1.45 |
+
+Why: at 32768 the one card keeps 2200-2360 expert slots (5.4-6.7 GiB) and the
+PCIe hand-off of the split costs more than the slots are worth. At 128000 and up
+the KV takes that room, the one card falls to 2112 slots (3.43 GiB) and drops to
+20-32 tok/s, while the split gives each card the KV of its own layers only and
+3969 + 2751 slots in total (#539, below), so it stays at 28-38 tok/s.
+
+**So the "one card is faster" rule only holds for a short context.** With the
+config's current `--max-context 131072` the two-card split is the faster one, by
+about 30%. Change `--max-context` in `strata-src/strata-swift-iq3_xxs.json` and
+pick the GPU count to match.
+
+## #539: the split's caches are sized over the WHOLE MODEL, not over the stage's own layers
+
+**What was wrong.** `--expert-cache-per-layer` gives every layer of the model the
+same number of slots, and the quota was computed over the whole model
+(`q = room / (every layer's blob)`). On a layer split that is twice wrong: the
+first stage runs layers [0, K) and the second stage the rest, so the first
+stage's cache reserved half its slots for layers it never runs, and its quota was
+computed over 48 layers when it only has K. Measured on 2x Arc B580 (Swift 1.5
+IQ3_XXS, `--max-context 131072`, `--layer-split auto`, K=27):
+
+| | slots in the cache | reachable | per layer, own layers |
+|---|---|---|---|
+| before | 3504 | 1971 (the other 1533 were the layers of the second stage's range) | 73 |
+| after | 3969 | 3969 | 147 |
+
+The second stage's cache had the same disease in a different shape: it was filled
+with a prefix of the global ranking, so the hottest layers took the most slots
+and a cold layer of the stage could get none - and a layer with no slots is
+served entirely over PCIe.
+
+**What changed.** The cache now knows the layers it serves
+(`ExpertCache::set_layer_range`, #539) and lays its slots out over that range:
+the quota, the layout and the fill are all over the stage's own layers, and
+each stage tracks its own profiled pairs (the stage's fill walks the stage's own
+profile, so within a layer that is the layer's own ranking). `STRATA_STAGE_PER_LAYER=0`
+keeps the old stage fill (a prefix of the ranking).
+
+**Measured, 2x Arc B580 12 GB, Swift 1.5 IQ3_XXS, `--max-context 131072`,
+`--layer-split auto` (K=27), `--expert-cache-per-layer`, `--kv int8`, `--spec 4`,
+MTP on, thinking off, 8 requests of 200-208 tokens (`scripts/tp-battery.sh`):**
+
+| | resident slots | decode hit rate | over PCIe | decode tok/s (steady) | garbled |
+|---|---|---|---|---|---|
+| before | 1971 + 2744 | 77-80% | 4.0-4.7% of routed | 28.9-35.7 (mean 32.3) | 0/8 |
+| after | 3969 + 2751 | 87.6-89.2% | 1.3-1.6% of routed | 32.2-38.3 (mean 35.8) | 0/8 |
+
++42% of the slots are reachable, +10 points of hit rate, three times less of the
+routed expert traffic over PCIe, and about +10% of decode. The stage's own
+per-layer quota on its own (`STRATA_STAGE_PER_LAYER=0`, the first stage's fix
+still on) measured the same: 85.3-89.8% hit, 32.7-37.6 tok/s - it is kept
+because it guarantees every layer of a stage has slots, which the prefix fill
+does not, but it is not what made the gain.
+
+The same fix is in the CUDA/HIP engine (`src/program/generate.cpp`), which had
+the same whole-model quota; it is not measured here (no NVIDIA/AMD card on this
+rig).
+
+The CPU pool matters too, and it matters more the longer the context is (the pool
+serves the experts the card cannot hold): at `--max-context 128000` on one card,
+13 pool workers gave 25-32 tok/s, 4 gave 20-25 tok/s.
+
+## The B580 TP2 spin bound: the default was too short, and the garbage was silent (2026-10-20)
+
+**What the worst case looked like.** With the device spin bound at its default 20,000
+reads (a layer split's stage waits on the host-served experts of the other stage, and
+an 8,000-expert gap waits far longer than that), the GPU gave up and went on with
+the experts' outputs missing. The next layers' routing was garbage, the logits went
+NaN, and the sampler answered with token 0 repeated - one request returned **120
+tokens of `"!!!!"`** and the engine logged it as a healthy **23.9 tok/s with no
+error at all**. That is the silent failure this card ships with (`docs/INTEL.md`,
+`sycl/include/strata/sycl_doorbell.hpp`): the grader's `STRATA_VERIFY_NO_HOST` trap
+reports ~100 tok/s on garbage by the same blindness.
+
+**Measured on 2x Arc B580 12 GB, Swift 1.5 IQ3_XXS, `--max-context 131072`,
+`--layer-split auto` (K=27), `--expert-cache-per-layer`, `--kv int8`, `--spec 4`,
+MTP on, thinking off - one 65-token prompt, `max_tokens=120`, greedy:**
+
+| `STRATA_SPIN_MAX` | guard (#879) | reply |
+|---|---|---|
+| 200 | off | **120 tokens of `"!!!!"`**, engine reported 23.9 tok/s, no error (silent garbage) |
+| 200 | on | `DONE nonfinite` twice, then a reported server error; **zero tokens emitted** |
+| default (unset) | off | a coherent 120-token reply ("Unit 7, a rust-flecked survey robot, rolled across the cracked asphalt..."); no garbage |
+| default (unset) | on | a reported `non-finite` error, not garbage |
+
+**What changed.** On B580 (the `xe` driver) `strata::spin_max()` returned a fixed
+20,000 reads and ignored the flag the engine already set for long waits
+(`spin_drafts_need_long_bound`, used for the no-MTP drafting case). A layer split
+whose stage has host-served experts now sets that flag, and the `xe` branch of
+`spin_max()` answers 2,000,000 reads (a few seconds) when it is set
+(`sycl/src/program/generate.cpp`, the `layer split: ... served by the host` line).
+The B580 config no longer needs a hand-written `STRATA_SPIN_MAX=300000` to avoid
+the garbage - it is the default now.
+
+The #879 guard is the backstop for the window that still goes bad: it turns the
+silent `"!!!!"` into a reported `DONE nonfinite` that drops the session and retries
+from token 0, instead of a poisoned reply.
+
+## How the context is set
+- The engine flag is `--max-context N` (KV/state capacity, default 4096,
+  `generate.cpp:404`); the value lives in the config's `args` array, so
+  `strata-src/strata-swift-iq3_xxs.json` line 23-24 holds
+  `"--max-context", "131072"`. There is no server-side override: the server reads
+  the same argument out of the engine's command line (`serve/server.py:802`) and
+  refuses a prompt that does not fit it (`serve/server.py:4013`).
+- It must be positive, hold the prompt plus the answer, and stay below 2^31
+  (`generate.cpp:2399-2405`). The engine does not cut it down to the model's
+  trained context; the model file carries no rope keys (`generate.cpp:2647`), so
+  rope scaling stays off and a longer context is allowed.
+- `--kv-grow` (or `STRATA_KV_GROW=1`) takes the KV only for the cells a request
+  reaches and gives the rest of the room to the expert cache
+  (`generate.cpp:760-763`, `6198`).
+- Above a 32768 context the prompt path borrows expert-cache slots, which is what
+  keeps the experts resident at a long context (`generate.cpp:2212-2228`,
+  `2248`). On a 12 GB card the borrow is 1351 slots (2.38 GiB) on one card and
+  1728 + 1666 slots on the split.

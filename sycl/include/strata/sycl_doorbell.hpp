@@ -143,7 +143,10 @@ inline uint32_t spin_max(const sycl::queue& q) {
 #ifdef STRATA_SYCL_SPIN_MAX
     else v = STRATA_SYCL_SPIN_MAX;
 #else
-    else if (intel_gpu_driver() == "xe") v = 20000u;
+    else if (intel_gpu_driver() == "xe") v = spin_long_drafts_flag().load() ? 2000000u : 20000u;   // B580 TP2: host-served
+                                                          // experts make a split's waits long, so a run that has them
+                                                          // needs the long bound; the default 20,000 reads expires and the
+                                                          // card goes on with the experts' outputs missing (silent "!!!!").
     else if (intel_gpu_driver().empty() && intel_gpu_gen(d) == IntelGpuGen::Battlemage)
         v = spin_long_drafts_flag().load() ? 2000000u : 20000u;
     else v = 2000000u;

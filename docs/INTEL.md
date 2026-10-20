@@ -808,26 +808,57 @@ Pictures follow the rule of every other card ([MODELS.md](MODELS.md#the-versions
 the card from 24 GB. `strata_control/vision_reader.py` is the one place for it. On an Arc:
 
 - **The CPU reader** is `strata-vision` (llama.cpp's mtmd). Setup compiles it into `engine-sycl/`, the server runs it on the host, and the
-  engine in the container reads the picture's embeddings from the host's `/dev/shm`, which `strata-sycl.sh` shares
-  (`STRATA_SYCL_SHM=0` keeps a private one). On the A750 a 448x448 picture takes 1.73 s.
+engine in the container reads the picture's embeddings from the host's `/dev/shm`, which `strata-sycl.sh` shares
+(`STRATA_SYCL_SHM=0` keeps a private one). On the A750 a 448x448 picture takes 1.73 s.
 - **The SYCL reader** is `strata-vision-sycl`, the same program on llama.cpp's SYCL backend (`tools/vision`, `STRATA_VISION_SYCL=ON`).
-  `setup --backend sycl --vision gpu` compiles it on the host when the oneAPI compiler (`icx`, `icpx`, `intel-oneapi-mkl-devel`) is
-  installed; without it setup says so and keeps the CPU reader. It needs the PC's oneAPI runtime, not the container. If it does not
-  start, the server falls back to the CPU reader with one log line. On the A750: 0.16 s per picture instead of 1.73 s (after a 30 s
-  first start that compiles the kernels), and the embeddings match the CPU reader's (cosine 0.9959 to 0.9999 over 8 pictures). It takes
-  VRAM the experts would use, which is why the rule gives it to 24 GB cards only.
+`setup --backend sycl --vision gpu` compiles it on the host when the oneAPI compiler (`icx`, `icpx`, `intel-oneapi-mkl-devel`) is
+installed; without it setup says so and keeps the CPU reader. It needs the PC's oneAPI runtime, not the container. If it does not
+start, the server falls back to the CPU reader with one log line. On the A750: 0.16 s per picture instead of 1.73 s (after a 30 s
+first start that compiles the kernels), and the embeddings match the CPU reader's (cosine 0.9959 to 0.9999 over 8 pictures). It takes
+VRAM the experts would use, which is why the rule gives it to 24 GB cards only.
 - **Default.** On for an Alchemist card (A750, A770, ...) with the CPU reader. An Arc of 24 GB or more also keeps the CPU reader by
-  default: the SYCL reader has not run on such a card (the B70 is gone), so `--vision gpu` asks for it and
-  `vision_reader.INTEL_GPU_READER_BY_DEFAULT` is the switch to flip once one has. A Battlemage card (B580, B70, ...) keeps pictures
-  **off** by default: the first picture on the Arc Pro B70 (engine 0.1.45, IQ3_S, 2026-10-19, CPU reader) logged an xe engine reset
-  (ccs + bcs) and `Fault response: Unsuccessful -EINVAL`, and the request ended 503. The CPU reader was in use, so the fault is in the engine on xe, not in a GPU reader; it
-  has not been looked at since. `--vision yes` turns pictures on there; setup says so.
+default: the SYCL reader has not run on such a card (the B70 is gone), so `--vision gpu` asks for it and
+`vision_reader.INTEL_GPU_READER_BY_DEFAULT` is the switch to flip once one has. A Battlemage card (B580, B70, ...) keeps pictures
+**off** by default: the first picture on the Arc Pro B70 (engine 0.1.45, IQ3_S, 2026-10-19, CPU reader) logged an xe engine reset
+(ccs + bcs) and `Fault response: Unsuccessful -EINVAL`, and the request ended 503. The CPU reader was in use, so the fault is in the engine on xe, not in a GPU reader; it
+has not been looked at since. `--vision yes` turns pictures on there; setup says so.
 
 Tested on the A750 (IQ3_XXS, 8K context, engine from f-021-int, JIT build, 2026-10-19): a picture with a red circle, a blue square and the
 words "STRATA 42", 8 variants, answered correctly by the CPU reader 10 of 10 (a first set with smaller text read "42" as "412"), and
 by the SYCL reader 10 of 10; two pictures in one request, a picture kept in the history of a second turn, and a long text prompt after the
 pictures all answered; a text request after every picture answered; 47 picture requests, outside and inside the container (inside, one
 answer was cut off by the 200-token limit of the test), no GPU fault in the kernel log, no 503.
+
+## The non-finite logits guard on the SYCL path (#879)
+
+**What it is.** When the head's logits are not finite, the engine used to answer with them anyway: the
+reply was one repeated token (`"!!!!"`), the classic symptom of a window that went wrong. The guard
+watches the head's logits on the device and stops the request instead of answering with them. The CUDA
+engine has had it since #879; the SYCL port got it on 2026-10-20.
+
+**How it works.** A device kernel scans the head logits by their EXPONENT BITS, not with a float
+comparison, so the fast-math the device compiler uses cannot fold the test away. The flags land in a
+mapped, device-writable buffer, and the kernel runs beside the greedy pick, so it adds no extra
+synchronization: the flags are read at the window's existing sync. Only the stage that owns the model
+head watches them, which on a layer split is the last stage.
+
+**What the request does then.** The tokens of the poisoned window are not emitted. The engine drops the
+live session and ends the request with `DONE nonfinite`; the server (which already understands that
+answer) retries a request that produced nothing once, reading the prompt from token 0.
+
+**Measured on 1x Arc B580 12 GB, Swift 1.5 IQ3_XXS, `--max-context 131072`** (the forced failure is
+the test hook `STRATA_NAN_INJECT`, which makes a chosen window report non-finite):
+
+```
+strata verify: STRATA_NAN_INJECT: window 3 reported as non-finite
+strata serve: non-finite logits (#879) in a prompt window at position 12 (row 0): its tokens are not emitted,
+  the request ends (DONE nonfinite) and the next request reads its prompt from token 0
+```
+
+**Cost: none that can be measured.** On 2x Arc B580 (layer split, `--max-context 131072`, 8 requests of
+200-208 tokens): guard on 32.2-38.3 tok/s at steady state, guard off 31.1-38.1 tok/s. `STRATA_NAN_GUARD=0`
+turns it off; `STRATA_NAN_INJECT=<n>[,<n>]` forces windows to report non-finite, which is how the guard
+is tested.
 
 ## Arc Pro B70 with a model that does not fit: Flash-Next IQ3_S (2026-10-07, branch f-141-intel)
 

@@ -185,6 +185,22 @@ public:
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
+    /// **#539: THE LAYERS THIS CACHE SERVES.**  A layer split's stage owns a RANGE of the model's layers, and
+    /// its slots must be laid out over THAT range and not over the whole model: with the whole model, a stage
+    /// that runs half the layers reserved half its slots for layers it never runs - on 2x Intel Arc B580
+    /// (Swift 1.5 IQ3_XXS, `--layer-split auto`, the split at layer 27) the first stage's cache held 3,504
+    /// slots and only 1,971 of them were reachable, the rest being the layers of the second stage's range.
+    /// The quota was the same waste in the sizing: `q = room / (every layer's blob)`, so the first stage got
+    /// 73 slots per layer where its own 27 layers could have had 147.
+    ///
+    /// Set BEFORE `open`/`open_sized` (the slot ranges are laid out there): `base` is the first model layer
+    /// this cache serves, `count` how many it serves.  (0, 0) = the whole model, which is what every
+    /// non-split caller gets and what this leaves unchanged by default.
+    void set_layer_range(int64_t base, int64_t count) { layer_base_ = base; layer_count_ = count; }
+    int64_t layer_base() const { return layer_base_; }
+    /// The layers this cache serves (0: the whole model, which is what an unsplit cache serves).
+    int64_t layer_count() const { return layer_count_; }
+
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
@@ -266,6 +282,8 @@ private:
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    int64_t layer_base_ = 0;      ///< #539: the first model layer this cache serves (0: the whole model)
+    int64_t layer_count_ = 0;     ///< #539: how many layers it serves (0: the whole model, until it is opened)
 };
 
 }  // namespace strata::core

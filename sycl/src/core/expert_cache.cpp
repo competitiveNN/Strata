@@ -707,6 +707,12 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
+    // #539: the layers this cache serves.  (0, 0) - the default - is the whole model, which is what every
+    // non-split caller gets; a layer split's stage sets its own range before opening the cache.
+    if (layer_count_ <= 0) {
+        layer_count_ = n_layers;
+        layer_base_ = 0;
+    }
     // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
     // stays allocation-free on the token path.
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
@@ -779,17 +785,28 @@ void ExpertCache::close() {
     fills_ = 0;
     admitted_ = 0;
     layer_next_.clear();
+    // #539: the layer range is NOT cleared here: it is a property of the cache's owner (which layers this
+    // cache serves), not of the arena, and `open()` starts with `close()` - clearing it there would drop the
+    // range the caller set before opening.
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
 /// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+///
+/// #539: on a layer split the cache serves a RANGE of the model's layers, and the quota is over THAT range:
+/// `q = slots_ / layer_count_` and the layer's own position in the range.  A layer outside the range owns
+/// nothing, so it cannot take a slot.  With the whole model (the default) this is the R4.2g rule unchanged.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
     lo = 0;
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
-    const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+    const int64_t count = layer_count_ > 0 ? layer_count_ : n_layers_;
+    const int64_t base = layer_count_ > 0 ? layer_base_ : 0;
+    if (layer < base || layer >= base + count) return;   // a layer this cache does not serve
+    const int64_t q = slots_ / count;
+    const int64_t rel = layer - base;
+    lo = rel * q;
+    hi = (rel == count - 1) ? slots_ : (rel + 1) * q;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
