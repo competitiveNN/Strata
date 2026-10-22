@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Configure + build the SYCL port inside strata-sycl-dev.  sycl/build.sh [target...]
-#   AOT=bmg-g31         ahead-of-time device code (empty: SPIR-V, JIT at the first start)
+#   AOT=bmg-g21         ahead-of-time device code for this card's Xe2 die (B580 / B570;
+#                       bmg-g31 for the Arc Pro B70) (empty: SPIR-V, JIT at the first start)
 #   I8_ESIMD=OFF        no fused int8 ESIMD expert kernels (stubs; the prompt's experts take the XMX path). AUTO (default) or ON otherwise.
 #   ALLOW_BAD_OCLOC=1   build although this ocloc is known to crash on the Battlemage kernels (see below)
 set -uo pipefail
