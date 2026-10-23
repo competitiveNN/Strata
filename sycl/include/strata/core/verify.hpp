@@ -332,6 +332,12 @@ private:
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
+    /// #871: the graph variant the pipelined windows were captured under (the zero-doorbell one while the stage
+    /// is all-resident, the doorbell one otherwise).  capture_all() captures every window size once, before any
+    /// window is in flight - a capture records on the stage's SHARED stream, so it cannot be done later - and the
+    /// residency can change after it (a prompt loan, a VRAM shrink, an adaptive swap).  The pipelined windows
+    /// therefore run the variant they were captured under, not the one the residency would pick now.
+    bool pl_ar_ = false;
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {

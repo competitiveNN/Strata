@@ -3646,6 +3646,10 @@ bool Verifier::capture_all(std::string &err) try {
                                */
     }
     pl_ple_rows_.assign((size_t) strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS, 0u);
+    // #871: capture() stored each window's graph under the variant the stage's residency picked THEN, and the
+    // pipelined windows can only run the variant they were captured under (a capture records on the stage's
+    // shared stream, so it cannot be done once a window is in flight).  Remember which one that was.
+    pl_ar_ = ar_on();
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -3694,7 +3698,15 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (exec_[T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    // #871: THE GRAPH A PIPELINED WINDOW RUNS.  run() picks the variant the stage's residency calls for - the
+    // zero-doorbell graph while every expert of [lb_, le_) is in VRAM, the doorbell graph otherwise - and capture()
+    // stores the graph under the same rule.  This used to look at the all-resident slot alone, which is EMPTY on
+    // every stage that is not all-resident: on the 2x Arc B580 (Swift 1.5 IQ3_XXS) only ~30% of the experts are
+    // in VRAM, so both stages run the doorbell graph and the pipelined path refused EVERY window with
+    // "verify: pipelined window not prepared (capture_all)" and then took the engine down with it.  The slot is
+    // the one capture_all() filled (pl_ar_), so the window runs the graph it was captured with.
+    dpct::experimental::command_graph_exec_ptr* const execp = pl_ar_ ? &exec_[T] : &exec_nr_[T];
+    if (*execp == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -3715,7 +3727,7 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    const dpct::err0 le = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*exec_[T]));
+    const dpct::err0 le = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(**execp));
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
@@ -3870,16 +3882,30 @@ bool Verifier::done(std::string &err) try {
 
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
+    codes.
     */
     /*
     DPCT1001: The statement could not be removed.
     */
     /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
+    DPCT1000: Error handling if-stmt was detected and could not be rewritten.
     */
+    // SYCL port: sycl_event_query answers 0 (the event is complete) or 1 (it is still running) and has NO error
+    // code, so cudaEventQuery's cudaErrorNotReady is a 1 here.  The port answered "verify: error" for every answer
+    // but 0, which is exactly the state a PIPELINED window is in after its last layer was served: the graph's own
+    // tail kernels are still running, so the first done() after a window returns 1 and the engine died on it.
+    // Wait for it instead, as CUDA's done() does, and only a real failure is an error.
+    if (q == 1) {
+        const double now = now_ms();
+        if (now - fl_flush_ms_ > 2.0) {   // flush WDDM and notice a dead graph, as run() does
+            fl_flush_ms_ = now;
+            (void) DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
+        }
+        if (now - fl_since_ms_ > 20000.0) {   // every layer served, and the graph still runs: #267 as above
+            err = "verify: the window never finished" + released_note(release_gpu_waits(5000));
+        }
+        return false;   // not finished yet
+    }
     if (q != 0) {
       err = std::string("verify: ") + dpct::get_error_string_dummy(q);
       return false;

@@ -209,3 +209,91 @@ The run-to-run spread is ±3 tok/s, larger than any difference between the pinne
 **Plateau attack (~90% hit rate):** sweep of `STRATA_PEER_HOT` (default 0.45 → 0.6) and `STRATA_SPLIT_MISS_MS` (default 190 → 280), cold n=8 each: neither moved tok/s (req8 ≈ 33-34 tok/s either way) or hit rate (~86-90%). Default 0.45/190 stands — the ~89% hit rate / ~34 cold / ~38 warm behavior is the robust ceiling on this host; no source change improves it within the tested levers.
 
 **B70-shaped default sweep on 2x B580 (round 3, keeper found):** `STRATA_PREFILL_MMQ=0` (the B70's Battlemage int8 prompt-experts MMQ path → FP16) beat the measured default `auto`: cold n=8 req8 = **36.7-36.8 tok/s** (two batteries, 36.8 / 36.7) vs default ~33-34 tok/s, with hit rate 90-92% vs ~89%. **`STRATA_PREFILL_MMQ=0` is kept.** `--prefill auto` chunk size tested below and above 8192 (`auto:2048` clamped to 8192 per generate.cpp:1885, `auto:16384` clamped to 12032 by VRAM): req8 = 39.4 / 36.9 respectively, within the ±3 tok/s run-to-run spread -- chunk size does not matter for short (~208 token) prompts. `--kv int8` vs `--kv fp16` tested back-to-back on a cold restart: req8 = 34.2 / 34.0 respectively -- no meaningful difference; **`--kv int8` is kept** (same speed, less VRAM). Round-3 confirmation on a fresh cold restart showed req8 = 29.6 tok/s (vs 36.7 earlier) -- run-to-run variance exceeds the ±3 tok/s rule of thumb on this host; the measured keeper advantage is ~0-10% cold steady with hit rate 90-92% vs ~89%.
+
+## `--pipeline-windows` now RUNS on 2x B580: two B70-shaped assumptions removed from the SYCL port (2026-10-23)
+
+The pipelined decode (stage 0 reads window K+1 while stage 1 reads window K) aborted on this
+rig: every window was refused with `verify: pipelined window not prepared (capture_all)` and
+the engine died with it (SIGABRT, then SIGSEGV after the first fix). Two root causes, both of
+them the "the card holds all its experts" shape (B70 24 GB, 100% resident):
+
+1. **`pl_launch()` picked the graph from the all-resident slot.** It read `exec_[T]`
+   (`sycl/src/core/verify.cpp:3708`) -- the slot `run()` uses when every expert of the stage is
+   in VRAM. On a B580 only ~30% of the experts are resident (the engine's own count:
+   "9312 experts of the later stages are not in VRAM"), so both stages run the **doorbell**
+   graph and the all-resident slot was empty. `capture_all()` now records the variant it
+   captured under (`pl_ar_ = ar_on()`, `verify.cpp:3652`; the member at
+   `sycl/include/strata/core/verify.hpp:335`) and `pl_launch()` launches THAT graph
+   (`verify.cpp:3730`).
+2. **`done()` read "still running" as "failed".** `dpct::sycl_event_query()` answers 0 (the
+   event is complete) or 1 (it is still running) and carries no error code; CUDA's
+   `cudaEventQuery` answers `cudaErrorNotReady` for the same state and the CUDA port waits on
+   it. The port turned every 1 into `verify: error` and died (exit -11) on the first window
+   whose graph tail kernels were still running. Now (`verify.cpp:3898`) a 1 means "not finished
+   yet": flush the queue every 2 ms, give up after 20 s with "verify: the window never
+   finished".
+
+Both fixes touch the pipelined path only; the serial decode is untouched.
+
+## generate.cpp: the split search prices a pipelined window as its SLOWEST stage (2026-10-23)
+
+`sycl/src/program/generate.cpp` priced a placement's decode window as the **sum** of the
+stages' times. That is right for the serial decode and wrong for the pipelined one: under
+`--pipeline-windows 2` stage 0 runs window K+1 while stage 1 runs window K, so a window costs
+the slower stage. Because the sum is the same for every placement (the 48 layers are shared
+out, both cards are 20 SMs at 2.85 GHz), the search had nothing but cache coverage to weigh
+and placed K=27 (27 layers on the first card, 21 on the second) -- an unbalanced split for an
+overlapped decode.
+
+The change (`generate.cpp:3683`, `3764-3770`, the report line at `3927`): with
+`--pipeline-windows >= 2` the window costs `max(stage)` instead of `sum(stage)`, so the search
+wants BALANCED stages. The serial path is byte-identical (the default placement does not move)
+and the line says which pricing it used, e.g.
+
+    layer split auto: K=24 - predicted 37.3 ms per decode window (the stages overlap: the slowest stage is the window's cost)
+
+The two experiment knobs tried alongside it measured no win and were dropped again:
+`STRATA_SPLIT_MODEL_QUOTA` (the runtime's per-layer quota fill modelled in the search: the
+placement did not move, K=27 either way) and `STRATA_SPLIT_COVER_B=6` (the coverage curve at
+K=26: median 33.9 tok/s against the keeper's 34.4, hit rate 90.4% against 91.5%). The default
+stays as measured.
+
+### Measured, cold batteries (n=10 identical story prompts, engine tok/s per request)
+
+2x Arc B580 12 GB, Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO IQ3_XXS, `--max-context 131072`,
+`--kv int8`, `--spec 4`, MTP on, `STRATA_VERIFY_NO_HOST=0`, a cold container restart before
+each battery (`scripts/tp-restart.sh` + `scripts/tp-battery.sh`):
+
+| Battery | Config | split | r1..r10 | median | warm tail r8-10 | hit rate | garbled |
+|---|---|---|---|---|---|---|---|
+| keeper-base2 | `autov512`, serial decode | K=28 | 35.1 39.5 41.3 40.1 40.3 40.3 38.7 41.0 39.3 40.2 | 40.2 | 41.0/39.3/40.2 | 91.3-92.8% | 0/10 |
+| keeper-base3 | `autov512`, serial decode | K=28 | 32.6 30.3 31.3 34.2 33.9 38.5 37.6 39.0 35.7 38.7 | 34.0 | 39.0/35.7/38.7 | ~91-93% | 0/10 |
+| pipe2a | `--pipeline-windows 2` | K=24 | 34.4 28.6 33.9 37.0 34.3 36.9 39.1 41.5 40.7 42.2 | 36.9 | 41.5/40.7/42.2 | 88.5-91.1% | 0/10 |
+| pipe2b | `--pipeline-windows 2` | K=24 | - 36.2 40.5 41.1 42.0 34.8 38.0 36.4 39.1 43.5 | 40.5 (r2-10) | 36.4/39.1/43.5 | 85.5-89.8% | 0/10 |
+| pipe2c | `--pipeline-windows 2` | K=24 | 36.5 37.5 40.5 33.7 39.3 41.0 38.9 38.7 38.8 38.2 | 38.5 | 38.7/38.8/38.2 | ~88% | 0/10 |
+| pipe2-k27 | `--pipeline-windows 2`, split pinned | K=27 | 27.6 28.8 31.5 33.8 34.3 34.1 38.1 38.3 38.7 37.6 | 34.0 | 38.3/38.7/37.6 | - | 0/10 |
+
+pipe2b's first request saw the engine exit -15 (SIGTERM); the server restarted it and the
+battery ran clean afterwards. One cold-start SIGTERM in ~44 pipelined requests, not reproduced
+since -- noted, not fixed.
+
+**What the numbers say.** The pipelined decode now runs on 2x B580 -- it used to abort the
+engine on the first window -- with correct output (0/30 garbled over the three auto-split
+batteries) and a hit rate (85-93%) in the serial path's range. It is **not measurably faster**:
+both modes land at ~40 tok/s warm and the host spread exceeds ±3 tok/s (the two keeper
+batteries alone differ by 6 tok/s in median). The timing run (`STRATA_DECODE_TIMING=1`) says
+why: the serial window is 46-59 ms (verify 42-53 ms = GPU-reach wait 15-20 ms + per-layer host
+8.7-11.6 ms + stage 0.01-0.07 ms, plus commit/emit 1.1-2.6 ms and draft 2.5-3.3 ms) and the
+overlapped window is 47-53 ms (verify 47-53 ms = GPU-reach wait 23.6-31.1 ms + per-layer host
+9.1-13.6 ms; the pipelined path's teacher-forced drafts roll back most of the speculative
+windows -- 38-65 rollbacks of ~101-114 windows, theta 0.20 -- and its commit/emit and draft sit
+inside the overlapped verify). The overlap hides the inter-card hand-off, which the timing puts
+at 0.01-0.14 ms -- not where the time goes. The ceiling is per-layer GPU compute (48 layers x
+~1.27 ms) and the ~10% expert misses read over PCIe (7-13.5 GB/s measured).
+
+**Conclusion.** `generate.cpp`'s pipeline-aware pricing is the source-level change this rig
+needed: it moves the split under `--pipeline-windows >= 2` (K=24 instead of K=27) while the
+default stays byte-identical, and with the `verify.cpp` fixes the pipelined mode is usable here
+at parity with the serial keeper. The balanced split is what keeps it competitive -- pinned at
+K=27 the pipelined mode runs ~2 tok/s slower (warm tail 38.3/38.7/37.6) -- and the ~40 tok/s
+warm ceiling on 2x B580 is compute-bound, not placement-bound.

@@ -3674,6 +3674,13 @@ int main(int argc, char **argv) try {
                          (double) cap[(size_t) i] / 1073741824.0);
         }
         const double miss_ms = std::getenv("STRATA_SPLIT_MISS_MS") ? std::atof(std::getenv("STRATA_SPLIT_MISS_MS")) : 190.0;
+        // --pipeline-windows 1 overlaps the PROMPT's stages and leaves the decode serial; 2 overlaps the decode as
+        // well (stage 0 runs window K+1 while stage 1 verifies window K), so only then does a placement's window
+        // cost its slowest stage instead of the sum of its stages.  The search runs before the pipeline's own
+        // allocations (the second verifier per stage, the GDN snapshots), so it cannot know whether they fit; a
+        // placement priced for the overlap and then served serially is the serial placement's split a card slower
+        // at worst, and the search says so in its line.
+        const bool pipe_decode = o.pipeline_windows >= 2;
         // ---- THE COVERAGE CURVE: HOW MUCH ROUTED MASS A CACHE HOLDS, AND WHY IT IS NO LONGER A POWER LAW.
         //
         // `mass[r]` used to be (r+1)^-1.2, fitted to the 5080+3090 sweep.  That fit is still right ON THE RIG IT
@@ -3745,10 +3752,23 @@ int main(int argc, char **argv) try {
             }
             held_mass /= std::max(total_mass, 1e-9);
             double ms = miss_ms * (1.0 - held_mass);
+            // THE PLACEMENT, PRICED THE WAY THE DECODE RUNS IT.  The serial decode runs the stages one after the
+            // other - one hand-off per window - so a window costs the SUM of the stages' times, and the sum is the
+            // same for every placement (the layers are shared out), which leaves the cache coverage as the only
+            // thing the search can weigh.  The PIPELINED decode (--pipeline-windows 2) overlaps the stages: stage 0
+            // runs window K+1 while stage 1 verifies window K, so a window costs the SLOWEST stage and the
+            // placement wants the stages BALANCED.  The serial path is priced as before, so the default placement
+            // does not move.  (What the pipelined decode spends on a rolled-back speculative window is not priced
+            // here: it is the drafter's acceptance, which is about the routing and not about where the layers are
+            // split, so it is the same for every placement this search compares.)
+            double stage_sum = 0.0, stage_max = 0.0;
             for (int i = 0; i < ns; ++i) {
                 const int64_t lb = i == 0 ? 0 : at[(size_t) i - 1], le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
-                ms += (double) (le - lb) * layer_ms[(size_t) i];
+                const double t = (double) (le - lb) * layer_ms[(size_t) i];
+                stage_sum += t;
+                stage_max = std::max(stage_max, t);
             }
+            ms += pipe_decode ? stage_max : stage_sum;
             return ms;
         };
         std::vector<int64_t> best, at((size_t) ns - 1);
@@ -3902,9 +3922,10 @@ int main(int argc, char **argv) try {
         split_at = best;
         std::string ks;
         for (const int64_t k : split_at) ks += (ks.empty() ? "" : ",") + std::to_string(k);
-        std::fprintf(stderr, "strata generate: layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
+        std::fprintf(stderr, "strata generate: layer split auto: K=%s - predicted %.1f ms per decode window%s; the caches "
                              "hold %lld of %zu profiled pairs (~%.1f%% of the routed mass), best of %lld placements\n",
-                     ks.c_str(), best_ms, (long long) best_held, profile.size(), 100.0 * best_mass, (long long) tried);
+                     ks.c_str(), best_ms, pipe_decode ? " (the stages overlap: the slowest stage is the window's cost)" : "",
+                     (long long) best_held, profile.size(), 100.0 * best_mass, (long long) tried);
     }
     for (size_t i = 0; i < split_at.size(); ++i)
         if (split_at[i] >= g.n_layers) {
