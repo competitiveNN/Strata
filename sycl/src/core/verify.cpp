@@ -1348,7 +1348,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         dpct::queue_ptr sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
             dpct::sync_barrier(ev_fork_, cs);
-            (sh_cs_)->ext_oneapi_submit_barrier({*ev_fork_});
+            ev_fork_->wait();   // cross-context: wait on host instead of submitting barrier on sh_cs_
         }
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
@@ -1411,7 +1411,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             if (sh_fork_late) {
                 dpct::sync_barrier(ev_fork_, cs);
-                (sh_cs_)->ext_oneapi_submit_barrier({*ev_fork_});
+                ev_fork_->wait();   // cross-context: wait on host instead of submitting barrier on sh_cs_
             }
             if (step_hook_ && !step_hook_(l, grp)) { if (err.empty()) err = "verify: stepped serve failed"; return false; }
         }
@@ -1558,7 +1558,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         if (sh_stream_on() && !prof_on_ &&
             sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
             ev_join_ != nullptr) {
-            cs->ext_oneapi_submit_barrier({*ev_join_});
+            ev_join_->wait();   // cross-context: wait on host instead of submitting barrier on cs
         }
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
@@ -2521,6 +2521,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
+        if (chain) {   // wait for the helper thread's prelaunch to finish before the next stage runs
+            if (!nl.join(err)) return false;
+            nl.handed = true;
+        }
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
