@@ -6009,6 +6009,18 @@ int main(int argc, char **argv) try {
     };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
+    // The adaptive tier's evictions mark host_res before their copies land; before each window the device's copy of
+    // the table must follow (CUDA patches changed entries on the verifier's stream via set_pre_launch/res_patch;
+    // SYCL uploads the whole table here, gated on res_dirty so nothing is re-uploaded when nothing changed).
+    bool res_dirty = false;
+    auto res_mark_dirty = [&]() { res_dirty = true; };
+    auto res_upload = [&]() {
+        if (d_res != nullptr) res_put(d_res);
+        for (auto& st : stages) {
+            const strata::core::OnDevice on(st->dev);
+            res_put(st->d_res);
+        }
+    };
     strata::core::TokenHits thits;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
@@ -7374,6 +7386,10 @@ int main(int argc, char **argv) try {
                     vs.slot_off = gs.cache.slot_offsets();
                     vs.n_slots = gs.cache.slots();
                     gs.ver.set_remote_expert_opt(remote_opt.get());
+                    gs.ver.set_pre_launch([&](dpct::queue_ptr /*cs*/, std::string& /*err*/) -> bool {
+                        if (res_dirty) { res_upload(); res_dirty = false; }
+                        return true;
+                    });
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max(o.spec, o.batch), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -7424,6 +7440,10 @@ int main(int argc, char **argv) try {
                     vs.blob = thits.blob;
                     vs.slot_off = gs.cache.slot_offsets();
                     vs.n_slots = gs.cache.slots();
+                    gs.ver_b.set_pre_launch([&](dpct::queue_ptr /*cs*/, std::string& /*err*/) -> bool {
+                        if (res_dirty) { res_upload(); res_dirty = false; }
+                        return true;
+                    });
                     if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                         std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -7441,6 +7461,10 @@ int main(int argc, char **argv) try {
                     }
                 }
             }
+            ver_b.set_pre_launch([&](dpct::queue_ptr /*cs*/, std::string& /*err*/) -> bool {
+                if (res_dirty) { res_upload(); res_dirty = false; }
+                return true;
+            });
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -7452,6 +7476,10 @@ int main(int argc, char **argv) try {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        ver.set_pre_launch([&](dpct::queue_ptr /*cs*/, std::string& /*err*/) -> bool {
+            if (res_dirty) { res_upload(); res_dirty = false; }
+            return true;
+        });
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -8190,7 +8218,11 @@ int main(int argc, char **argv) try {
         auto apply_pending = [&](bool wait) {
             try {
         if (peer.valid()) peer.apply_pending(wait);
-            if (pending.empty()) return;
+            if (pending.empty()) {
+                // only the host's table moved (an eviction whose swap-in has not been chosen yet): the device's copy follows
+                if (res_dirty) { res_upload(); res_dirty = false; }
+                return;
+            }
             if (wait) adapt_ev->wait_and_throw();
             else if (adapt_ev->get_info<
                          sycl::info::event::command_execution_status>() !=
@@ -8213,6 +8245,7 @@ int main(int argc, char **argv) try {
             pending.clear();
             pending_age = 0;
             res_upload();
+            res_dirty = false;
         }
         catch (sycl::exception const &exc) {
           std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -8336,6 +8369,7 @@ int main(int argc, char **argv) try {
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                res_mark_dirty();   // the device's table still names this expert's slot
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
