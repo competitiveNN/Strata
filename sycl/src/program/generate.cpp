@@ -1311,6 +1311,22 @@ bool adapt_nowait() {
     return v;
 }
 
+/// STRATA_ADAPT_OVERLAP=1: the adaptive tier's copies land while the next decode window already runs.  The window
+/// sees the swapped-in experts as resident from its first layer, exactly as after #463's wait (so the tokens are the same
+/// ones); what changes is only when the bytes arrive: the copies go in layer order and the verify window holds a layer's
+/// plan back until that layer's copies have landed (AdaptGate in strata/core/verify.hpp).  The ~10 ms a 96-swap round
+/// took at the next window's start (PCIe 3.0 x16, Q2_0) is then hidden behind the window.  Opt-in on every backend
+/// (=1 turns it on); the startup log names the state, and why when it cannot run.
+bool adapt_overlap() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_ADAPT_OVERLAP");
+        // Opt-in on every backend (#2010): it was on by default on Linux CUDA from 0.1.43 and later measured 21% SLOWER
+        // decode on an RTX 5090 Laptop, so it is opt-in everywhere now.
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
 /// #463 without the stall: a verify window takes the adaptive tier's previous swaps only once they are this many windows
 /// old, and then waits for their copies (which have landed by then).  The window that first computes a swapped-in expert on
 /// the GPU depends only on the window count, as with #463's wait, so the answers are as reproducible.  Default 1 = #463 and
@@ -6623,7 +6639,7 @@ int main(int argc, char **argv) try {
         aa.batch = o.batch > 0;
         aa.peer = peer.valid();
         aa.remote_opt = remote_opt != nullptr;
-        aa.adapt_overlap = false;
+        aa.adapt_overlap = adapt_overlap();
         o.adapt_async_self = strata::core::adapt_async_self_decides(aa);
     }
     if (o.resident_cpu_experts) {
@@ -8152,6 +8168,43 @@ int main(int argc, char **argv) try {
           std::exit(1);
         }
         };
+        // 0.1.43 STRATA_ADAPT_OVERLAP=1: the adaptive tier's copies land while the next decode window already runs.
+        // The single-GPU, plain-RAM-arena decode loop only.
+        strata::core::AdaptGate agate;
+        bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
+        bool aov = false;
+        int64_t aov_flips = 0;
+        // #2010: the overlap is opt-in on every backend now, so the off state is the default and has to be visible too.
+        // The predicates are side-effect free, so they are read in both states: they name why it could not run.
+        const bool aov_want = adapt_overlap();
+        const char* aov_why = multi_gpu || !stages.empty() ? "not on a layer split"
+                              : peer.valid() ? "not with --peer-device"
+                              : remote_opt ? "not with --remote-expert-opt"
+                              : o.adapt_async ? "not with --adapt-async"
+                              : o.pipeline_windows > 0 ? "not with --pipeline-windows"
+                              : pin_blobs_on() ? "not with page-locked swap sources"
+                              : strata::core::dma_batch_mode() != 0 ? "not with STRATA_DMA_BATCH"
+                              : adapt_lag() != 1 || adapt_nowait() ? "not with STRATA_ADAPT_LAG / STRATA_ADAPT_NOWAIT"
+                              : src.complement_ready() ? "not in the resident RAM mode (see STRATA_ADAPT_OVERLAP_RESIDENT)"
+                              : drive.d.usage.empty() ? "the adaptive tier is off"
+                              : nullptr;
+        if (aov_want) {
+            if (aov_why == nullptr) {
+                agate.ticks.resize((size_t) g.n_layers + 1);
+                for (int64_t l = 0; l <= g.n_layers; ++l) agate.ticks[(size_t) l] = {&agate, (int32_t) l};
+                agate.has.assign((size_t) g.n_layers, 0);
+                if (!ver.set_adapt_gate(&agate)) aov_why = "the device-planned layers (STRATA_VERIFY_DEVICE_PLAN) are on";
+            }
+            aov = aov_why == nullptr;
+            if (aov)
+                std::fprintf(stderr, "strata serve: adaptive overlap (STRATA_ADAPT_OVERLAP=0 turns it off): the adaptive tier's copies land while the next window runs "
+                                     "(same tokens, a layer waits for its own copies)\n");
+            else if (std::getenv("STRATA_ADAPT_OVERLAP") != nullptr)
+                std::fprintf(stderr, "strata serve: STRATA_ADAPT_OVERLAP=1 is off: %s\n", aov_why);
+        } else
+            std::fprintf(stderr, "strata serve: adaptive overlap: off%s%s\n",
+                         aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
+        (void) aov_flips;
         auto apply_pending = [&](bool wait) {
             try {
         if (peer.valid()) peer.apply_pending(wait);
@@ -8183,6 +8236,10 @@ int main(int argc, char **argv) try {
             pending_age = 0;
             res_upload();
             res_dirty = false;
+            if (aflipped) {   // 0.1.43: the copies have landed (STRATA_ADAPT_OVERLAP)
+                agate.active.store(false, std::memory_order_release);
+                aflipped = false;
+            }
         }
         catch (sycl::exception const &exc) {
           std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -8220,6 +8277,14 @@ int main(int argc, char **argv) try {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (aov) {   // 0.1.43: copies go in layer order and each layer's landing is told to the verify window
+                std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) {
+                    return a.layer < b.layer;
+                });
+                agate.landed.store(-1, std::memory_order_release);
+                agate.has.assign((size_t) g.n_layers, 0);
+                for (const Swap& s : swaps) agate.has[(size_t) s.layer] = 1;
+            }
             // the copies back read the cache of the card that owns each layer (see resident_stage_swaps)
             auto home_of = [&](int64_t layer) -> SwapHome {
                 const int stn = multi_gpu ? stage_of(layer) : 0;
@@ -8309,6 +8374,16 @@ int main(int argc, char **argv) try {
                 res_mark_dirty();   // the device's table still names this expert's slot
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                if (aov && (si + 1 == (size_t)swaps.size() || swaps[si + 1].layer != s.layer)) {
+                    auto tk = &agate.ticks[(size_t) s.layer];
+                    adapt_stream->submit([tk](sycl::handler &h) {
+                        h.host_task([tk]() {
+                            auto* gate = tk->gate;
+                            int32_t cur = gate->landed.load(std::memory_order_relaxed);
+                            while (cur < tk->layer && !gate->landed.compare_exchange_weak(cur, tk->layer, std::memory_order_release)) {}
+                        });
+                    });
+                }
             }
             if (!cp_dst.empty() &&
                 strata::core::copy_blobs(cp_dst.data(), cp_src.data(),
@@ -11737,6 +11812,20 @@ int main(int argc, char **argv) try {
                 // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
                 // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
                 if (adapt_nowait()) apply_pending(false);
+                else if (aov && !pending.empty() && !aflipped) {
+                    // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
+                    // the copies still landing are waited for per layer inside the window (AdaptGate).  The plain wait is
+                    // used whenever the resident RAM mode is active (no soft-commit upgrade in the SYCL port yet).
+                    if (src.complement_ready()) {
+                        apply_pending(true);
+                    } else {
+                        for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
+                        res_upload();
+                        aflipped = true;
+                        ++aov_flips;
+                        agate.active.store(true, std::memory_order_release);
+                    }
+                }
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
@@ -12754,6 +12843,7 @@ int main(int argc, char **argv) try {
         dpct::event_ptr adapt_ev = nullptr;
         adapt_ev = new sycl::event();
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
+        // 0.1.43 STRATA_ADAPT_OVERLAP=1: the adaptive tier's copies land while the next decode window already runs;
         auto apply_pending = [&](bool wait) {
             try {
         if (pending.empty()) return;
