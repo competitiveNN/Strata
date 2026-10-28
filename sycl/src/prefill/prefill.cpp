@@ -2096,6 +2096,24 @@ struct PeTimer {
         dpct::select_device(prev);
     }
 };
+
+// Issue #29: one layer of a prompt chunk is one bounded step - the attention, the MoE above the routing, and the
+// expert stream of every expert the chunk's tokens route to that is not in VRAM yet (a cold --expert-cache auto,
+// or a chunk that routes to most of them).  On the SYCL port that stream is the copy engine reading the GGUF over
+// PCIe, and it can outlast the serve watchdog's 60 s: layer 0 of a 600-token prompt on an Arc B580 with
+// --stream-experts took over it, so the watchdog ended an engine that was working (its "no progress" abort, exit
+// code -6).  A layer is given the time its tokens need - 60 s for the layer's own work plus 1 s per 4 tokens, at
+// most an hour, the bound the session files' phases already use (session_phase_limit_s) - and a window that
+// really stops moving is still ended when the allowance runs out.  STRATA_PREFILL_LAYER_S names an exact bound in
+// seconds (0: no allowance, the ordinary watchdog limit).
+int64_t prefill_layer_limit_s(int64_t tokens) {
+    static const int64_t asked = [] {
+        const char* e = std::getenv("STRATA_PREFILL_LAYER_S");
+        return e ? std::atoll(e) : -1;
+    }();
+    if (asked >= 0) return asked;
+    return std::min<int64_t>(3600, 60 + std::max<int64_t>(tokens, 0) / 4);
+}
 }  // namespace
 
 bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
@@ -2741,6 +2759,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
+            // #29: this layer is allowed the time its expert stream needs (prefill_layer_limit_s) instead of the
+            // watchdog's bare 60 s: a cold chunk's first layer streams every expert it routes to over PCIe and is
+            // still moving.  The next layer's beat drops back to the ordinary limit.
+            core::progress_allow(prefill_layer_limit_s(T));
             const core::LayerView v(*m.wt, l);
             if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
