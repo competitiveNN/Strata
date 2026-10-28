@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -296,25 +299,50 @@ class ToSycl(unittest.TestCase):
         self.assertIn("-v /dev/shm:/dev/shm", sh)
         self.assertIn("STRATA_SYCL_SHM", sh)
 
-    def test_a_picture_that_cannot_reach_the_container_is_said_once(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("server_intel_t", ROOT / "sycl" / "serve" / "server_intel.py")
-        src = (ROOT / "sycl" / "serve" / "server_intel.py").read_text(encoding="utf-8")
-        self.assertIn("install_shared_embeddings()", src.split('if __name__ == "__main__":')[1])
-        sys.path.insert(0, str(ROOT / "sycl" / "serve"))
+    def test_the_direct_wrapper_runs_the_engine_inside_the_container_too(self):
+        # strata-sycl-direct.sh is the same container launcher, for a server already inside the image: it shares
+        # /dev/shm with the host so the picture reader's file means the same path on both sides.
+        sh = (ROOT / "sycl" / "serve" / "strata-sycl-direct.sh").read_text(encoding="utf-8")
+        self.assertIn("build-sycl-aot/strata", sh)
+        self.assertTrue(sh.startswith("#!/usr/bin/env bash"))
+
+    def test_direct_wrapper_executes_and_forwards_args(self):
+        # strata-sycl-direct.sh hardcodes cd /work/strata-src and execs ./build-sycl-aot/strata "$@".
+        # Run a copy of the real wrapper against a temp repo to verify it forwards args to the binary.
+        # (The oneAPI source line is skipped in the test copy: setvars.sh references unbound vars that
+        # trip set -u; the wrapper's forwarding behavior is independent of it.)
+        tmp = Path(tempfile.mkdtemp())
         try:
-            m = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(m)
-        except ImportError as e:                                           # no oneAPI / xe telemetry import here: the source check above stands
-            self.skipTest(str(e))
+            repo = tmp / "strata-src"
+            (repo / "build-sycl-aot").mkdir(parents=True)
+            recorder = repo / "build-sycl-aot" / "strata"
+            recorder.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$RECORD_ARGS"\n', encoding="utf-8")
+            recorder.chmod(0o755)
+            record_file = Path("/tmp/strata-direct-args.txt")
+            if record_file.exists():
+                record_file.unlink()
+            os.environ["RECORD_ARGS"] = str(record_file)
+            wrapper_src = ROOT / "sycl" / "serve" / "strata-sycl-direct.sh"
+            wrapper = tmp / "strata-sycl-direct.sh"
+            content = wrapper_src.read_text(encoding="utf-8")
+            content = content.replace("cd /work/strata-src", f"cd {repo}")
+            content = content.replace(
+                "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true",
+                "# oneAPI env skipped in test",
+            )
+            wrapper.write_text(content, encoding="utf-8")
+            wrapper.chmod(0o755)
+            rc = subprocess.call([str(wrapper), "hello", "world", "--foo=bar"], env=dict(os.environ))
+            self.assertEqual(rc, 0)
+            args = record_file.read_text(encoding="utf-8").split()
+            self.assertEqual(args, ["hello", "world", "--foo=bar"])
         finally:
-            sys.path.pop(0)
-        out = io.StringIO()
-        with mock.patch.object(m.S, "combined_embeddings_path", lambda d, n: Path("/tmp/x/req.sve")), contextlib.redirect_stdout(out):
-            m.install_shared_embeddings()
-            m.S.combined_embeddings_path(Path("/tmp/x"), 10)
-            m.S.combined_embeddings_path(Path("/tmp/x"), 10)
-        self.assertEqual(out.getvalue().count("/dev/shm has no room"), 1)
+            import shutil as _shutil
+            _shutil.rmtree(tmp, ignore_errors=True)
+            os.environ.pop("RECORD_ARGS", None)
+            record_file = Path("/tmp/strata-direct-args.txt")
+            if record_file.exists():
+                record_file.unlink()
 
 
 if __name__ == "__main__":

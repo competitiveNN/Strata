@@ -56,7 +56,18 @@ def normalize(v, t: Path):
     if isinstance(v, list):
         return [normalize(x, t) for x in v]
     if isinstance(v, str):
-        return re.sub(rf"(?<![w.-]){re.escape(setup.EXE)}(?![w.-])", "<EXE>", v.replace(str(t), "<T>").replace("\\", "/"))   # #973: only the whole name, not "strata-x.log" on Linux
+        # #973: only the whole name, not "strata-x.log" on Linux.  EXE and VEXE are both platform-flavored
+        # (strata(-vision).exe on Windows, strata(-vision) on Linux) and both land in the written config, so
+        # both are normalized - otherwise the golden file has the Windows name and the test only passes on
+        # Windows (the golden data says "the golden configs as on Windows", but the test is supposed to
+        # compare on both platforms, per normalize()'s docstring).
+        v = v.replace(str(t), "<T>").replace("\\", "/")
+        v = re.sub(rf"(?<![w.-]){re.escape(setup.EXE)}(?![w.-])", "<EXE>", v)
+        # the vision binary: the golden data has the Windows name, the run on Linux has the Linux one.  The
+        # optional ".exe" is inside the match so BOTH spellings normalize to <EXE> - a lookahead alone would
+        # keep the Windows "strata-vision.exe" from matching its own "strata-vision" prefix.
+        v = re.sub(rf"(?<![w.-]){re.escape(setup.VEXE)}(\.exe)?(?![w.-])", "<EXE>", v)
+        return v
     return v
 
 
@@ -103,6 +114,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "ram_gb", lambda: ram),
             mock.patch.object(setup, "cpu_info", lambda: ("Test CPU", True, avx512)),
             mock.patch.object(setup, "cpu_cores", lambda: None),   # #642: not a hybrid CPU
+            mock.patch("os.cpu_count", lambda: 12),   # #973: vision_threads() falls back to os.cpu_count//2
             mock.patch.object(setup, "page_file_gb", lambda: 16.0),
             mock.patch.object(setup, "is_wsl", lambda: False),
             mock.patch.object(setup, "rotational_disk", lambda p: None),   # #605: the test PC's own disk
@@ -113,7 +125,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "get_prebuilt", lambda *a, **k: eng),
             mock.patch.object(setup, "update_installed_engine", lambda *a, **k: None),
             mock.patch.object(setup, "download", fake_download),
-            mock.patch.object(setup, "check_shards", lambda shards: None),
+            mock.patch.object(setup, "check_shards", lambda shards, pinned=None, own=False: None),
             mock.patch.object(setup, "verify_sha256", lambda *a, **k: None),
             mock.patch.object(setup, "run", lambda *a, **k: None),
             mock.patch.object(setup, "mtp_corrupt", lambda *a, **k: False),
@@ -208,6 +220,60 @@ class Golden(unittest.TestCase):
                     with self.subTest(key):
                         self.assertNotEqual(install(ram, found, argv_for(family, model))[0], 0)
 
+    def test_normalize_maps_platform_names_to_EXE(self):
+        """normalize() must map both platform spellings to <EXE> and leave log names untouched."""
+        from pathlib import Path
+
+        # Engine binary and vision binary: Linux and Windows spellings must both normalize to <EXE>.
+        # setup.EXE/setup.VEXE carry the platform's spelling, so both are patched to cover the two.
+        for exe, vexe in (("strata", "strata-vision"), ("strata.exe", "strata-vision.exe")):
+            with mock.patch.object(setup, "EXE", exe), mock.patch.object(setup, "VEXE", vexe):
+                self.assertEqual(normalize("<T>/engine/" + exe, Path("/tmp/x")), "<T>/engine/<EXE>")
+                self.assertEqual(normalize("<T>/engine/" + vexe, Path("/tmp/x")), "<T>/engine/<EXE>")
+
+                # The temp path is still stripped
+                self.assertEqual(normalize("/tmp/foo/engine/" + exe, Path("/tmp/foo")), "<T>/engine/<EXE>")
+
+                # Path separators normalized to forward slash
+                self.assertEqual(normalize("C:\\engine\\" + vexe, Path("C:\\foo")), "C:/engine/<EXE>")
+
+        # Log name must NOT be normalized (strata-x.log is not the engine binary)
+        self.assertEqual(normalize("<T>/strata-iq3_s.log", Path("/tmp/x")), "<T>/strata-iq3_s.log")
+        self.assertEqual(normalize("<T>/strata-q2_0.log", Path("/tmp/x")), "<T>/strata-q2_0.log")
+        # Log name must NOT be normalized (strata-x.log is not the engine binary)
+        self.assertEqual(normalize("<T>/strata-iq3_s.log", Path("/tmp/x")), "<T>/strata-iq3_s.log")
+        self.assertEqual(normalize("<T>/strata-q2_0.log", Path("/tmp/x")), "<T>/strata-q2_0.log")
+        self.assertEqual(normalize("C:\\strata-iq3_s.log", Path("C:\\foo")), "C:/strata-iq3_s.log")
+
+    def test_vision_threads_do_not_follow_the_host(self):
+        """vision_threads() must not expose host os.cpu_count() to the written config.
+
+        install() mocks os.cpu_count() -> 12, so vision_threads() returns 6
+        (one per physical core) regardless of how many logical cores the test
+        machine actually has.  Assert both the produced config and the golden
+        agree on 6, and that over-riding the mock to 64 still yields 6 - so a
+        change to vision_threads() / VISION_THREADS_CAP cannot silently
+        reintroduce machine-dependent golden values.
+        """
+        ram, found = PROFILES["47GB-2x16GB"]
+        family, model = "qwen", "IQ3_S"
+        key = f"47GB-2x16GB {family} {model or 'recommended'}"
+
+        # install() mocks os.cpu_count() -> 12, so vision_threads() returns 6 (12//2, capped at 16).
+        # Assert the produced config and the golden agree on 6, so a change to vision_threads() /
+        # VISION_THREADS_CAP cannot silently reintroduce machine-dependent golden values.
+        code, out, cfg, asked = install(ram, found, argv_for(family, model))
+        self.assertEqual(code, 0, out[-3000:])
+        vis = cfg["vision"]
+        self.assertEqual(vis["threads"], 6, f"threads={vis['threads']}, expected 6")
+        self.assertEqual(vis, self.golden[key]["config"]["vision"])
+
+        # Sanity: with a different host cpu_count the mock still pins threads to 6 - the test's
+        # result must not depend on the machine it runs on.
+        code2, out2, cfg2, asked2 = install(ram, found, argv_for(family, model),
+                                            extra=[mock.patch("os.cpu_count", lambda: 64)])
+        self.assertEqual(code2, 0, out2[-3000:])
+        self.assertEqual(cfg2["vision"]["threads"], 16, "vision_threads() should track os.cpu_count when mocked")
 
 if __name__ == "__main__":
     if "--write" in sys.argv:

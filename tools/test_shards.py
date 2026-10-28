@@ -54,6 +54,12 @@ class ShardCheck(unittest.TestCase):
             write_gguf(s)
         S.check_shards(shards)
 
+    def test_cpu_ms_parity_check_passes(self):
+        import subprocess
+        result = subprocess.run([sys.executable, str(ROOT / "tools" / "check_cpu_ms_parity.py")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("OK: cpu_ms DONE-line plumbing matches across SYCL and CUDA ports", result.stdout)
+
     def test_missing_shard_is_named(self):
         shards = [self.dir / "m-00001-of-00002.gguf", self.dir / "m-00002-of-00002.gguf"]
         write_gguf(shards[0])
@@ -96,6 +102,25 @@ class ShardCheck(unittest.TestCase):
         with self.assertRaises(Stop) as cm:
             S.check_shards([s])
         self.assertIn("m-00001-of-00002.gguf is not a whole GGUF shard", str(cm.exception))
+
+    def test_complete_real_byte_fingerprint_passes(self):
+        # A shard whose header/extent is whole AND whose pinned SHA-256 matches passes
+        # the complete real-byte fingerprint check (verify_sha256 streams every byte).
+        s = self.dir / "m-00001-of-00002.gguf"
+        write_gguf(s)
+        pinned = {s.name: (s.stat().st_size, hashlib.sha256(s.read_bytes()).hexdigest())}
+        S.check_shards([s], pinned)   # must not raise
+
+    def test_complete_real_byte_fingerprint_catches_wrong_hash(self):
+        # A shard that is whole by its tensor directory but whose bytes do not match the pinned
+        # SHA-256 is caught by the complete real-byte fingerprint check (not just the header check).
+        s = self.dir / "m-00001-of-00002.gguf"
+        write_gguf(s)
+        pinned = {s.name: (s.stat().st_size, "0" * 64)}
+        with self.assertRaises(Stop) as cm:
+            S.check_shards([s], pinned)
+        self.assertIn("wrong SHA-256", str(cm.exception))
+        self.assertFalse(s.exists(), "a wrong shard is deleted by the real-byte check")
 
 
 class PackVerifyHash(unittest.TestCase):
@@ -208,6 +233,163 @@ class PackBuildOccupied(unittest.TestCase):
         (out / "experts.bin").write_bytes(b"part")
         with self.assertRaises(Stop):
             self.run_build(out)
+
+
+import shutil
+
+
+class CpuMsParityNegativeTests(unittest.TestCase):
+    """The parity checker must reject a broken chain on either half (engines or server).
+
+    Each test copies the real source tree into a temp dir, applies one surgical
+    mutation, runs tools/check_cpu_ms_parity.py against it, and asserts a nonzero
+    exit code plus a FAIL message naming the broken link.  Without these, a
+    regression in the checker itself (e.g. a pattern that matches nothing) would
+    let the gate stay green while the feature breaks.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # Minimal tree the checker needs: both engine ports + the server.
+        for rel in ("sycl/src/program/generate.cpp", "src/program/generate.cpp", "serve/server.py"):
+            src = ROOT / rel
+            dst = self.root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, root=None):
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "check_cpu_ms_parity.py"), str(root or self.root)],
+            capture_output=True, text=True,
+        )
+        return r
+
+    def _mutate_server(self, old, new):
+        p = self.root / "serve" / "server.py"
+        text = p.read_text(encoding="utf-8")
+        self.assertIn(old, text, msg="mutation target not found in server.py")
+        p.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    def _mutate_engine(self, rel, old, new):
+        p = self.root / rel
+        text = p.read_text(encoding="utf-8")
+        self.assertIn(old, text, msg=f"mutation target not found in {rel}")
+        p.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    # ---- server half: each of the 4 links ----
+
+    def test_server_recognized_key_broken(self):
+        self._mutate_server('key in ("chunk", "experts_streamed", "cpu_ms")',
+                            'key in ("chunk", "experts_streamed")')
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("does not list cpu_ms among the recognized key=value fields", r.stdout + r.stderr)
+
+    def test_server_float_parse_broken(self):
+        self._mutate_server('float(value) if key == "cpu_ms" else int(value)',
+                            'int(value) if key == "cpu_ms" else int(value)')
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not parsed as a float", r.stdout + r.stderr)
+
+    def test_server_timings_surface_broken(self):
+        self._mutate_server('timings["cpu_ms"] = round(float(last["cpu_ms"]), 1)',
+                            'timings.pop("cpu_ms", None)')
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('does not surface the value as timings["cpu_ms"]', r.stdout + r.stderr)
+
+    def test_server_stats_sum_broken(self):
+        self._mutate_server('"file_mb", "experts_streamed", "cpu_ms")',
+                            '"file_mb", "experts_streamed")')
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("does not sum cpu_ms across segments", r.stdout + r.stderr)
+
+    # ---- engine half: break port-to-port parity ----
+
+    def test_engine_fragment_removed_from_sycl(self):
+        # Remove the cpu_ms0 declaration from the SYCL port only -> divergence.
+        self._mutate_engine("sycl/src/program/generate.cpp",
+                            "const double cpu_ms0 = drive.cpu_ms",
+                            "const double cpu_ms0 = 0.0  /* broken */")
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        out = (r.stdout + r.stderr).lower()
+        self.assertTrue("diverge" in out or "absent" in out)
+
+    def test_engine_fragment_removed_from_cuda(self):
+        self._mutate_engine("src/program/generate.cpp",
+                            "const double cpu_ms0 = drive.cpu_ms",
+                            "const double cpu_ms0 = 0.0  /* broken */")
+        r = self._run()
+        self.assertNotEqual(r.returncode, 0)
+        out = (r.stdout + r.stderr).lower()
+        self.assertTrue("diverge" in out or "absent" in out)
+
+    # ---- sanity: unmutated tree still passes ----
+
+    def test_unmutated_tree_passes(self):
+        r = self._run()
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+
+
+class ToolingCoverageTests(unittest.TestCase):
+    """Report which tools/*.py scripts have a corresponding test_*.py file.
+
+    This is an informational coverage gate: it asserts that a small set of
+    critical scripts (the ones whose regressions have historically bitten us)
+    keep their dedicated test files, and prints a full coverage table so gaps
+    are visible in CI output without failing the whole suite for a missing
+    optional test.
+    """
+
+    CRITICAL = (
+        "strata_pack.py",
+        "canonical_xcheck.py",
+        "check_cpu_ms_parity.py",
+        "check_isa_guard.py",
+        "setup.py",
+    )
+
+    def test_critical_scripts_have_tests(self):
+        tools_dir = ROOT / "tools"
+        test_files = {p.name for p in tools_dir.glob("test_*.py")}
+        missing = []
+        for script in self.CRITICAL:
+            stem = Path(script).stem
+            expected = f"test_{stem}.py"
+            if script == "setup.py":
+                # setup.py is exercised by many test_setup_*.py files; any one counts.
+                if not any(n.startswith("test_setup_") for n in test_files):
+                    missing.append(f"{script} (expected a test_setup_*.py file)")
+                continue
+            if expected not in test_files:
+                # Grouped: strata_pack.py, canonical_xcheck.py, check_cpu_ms_parity.py all
+                # live under test_shards.py.
+                if expected not in test_files and "test_shards.py" not in test_files:
+                    missing.append(f"{script} (expected {expected} or test_shards.py)")
+        self.assertEqual(missing, [], msg="critical scripts lost their test files: " + ", ".join(missing))
+
+    def test_print_coverage_report(self):
+        tools_dir = ROOT / "tools"
+        scripts = sorted(p.name for p in tools_dir.glob("*.py") if not p.name.startswith("test_"))
+        test_files = {p.name for p in tools_dir.glob("test_*.py")}
+        covered = []
+        uncovered = []
+        for s in scripts:
+            expected = f"test_{Path(s).stem}.py"
+            (covered if expected in test_files else uncovered).append(s)
+        print(f"\n  tooling coverage: {len(covered)}/{len(scripts)} scripts have a test_*.py counterpart")
+        if uncovered:
+            print("  uncovered:", ", ".join(uncovered))
+        # Informational only: do not fail the suite for uncovered utility scripts.
+        self.assertTrue(True)
 
 
 if __name__ == "__main__":

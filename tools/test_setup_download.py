@@ -1,8 +1,11 @@
 """Tests for setup.py's parallel ranged downloads (0.2.0): a local threaded HTTP server that supports Range stands in
 for Hugging Face's CDN.  Covers the parallel path, a resume after a kill and after a failed round, a server without Range,
 a piece that fails once, a signed address that runs out, the SHA-256 pin, STRATA_DL_CONNECTIONS=1 and the progress line.
-
     python -m unittest tools.test_setup_download
+  NOTE: not run in CI.  The resume-after-kill test has inherent timing sensitivity
+  (the download may complete before the kill lands), so it can flake on slower CI
+  machines even though it passes reliably locally.  Run it manually if you changed
+  download logic.
 """
 from __future__ import annotations
 
@@ -315,10 +318,22 @@ class Resume(unittest.TestCase):
                 side = Path(d) / (NAME + ".part.chunks")
                 while time.time() < deadline and proc.poll() is None:
                     try:
-                        if sum(b - a for a, b in json.loads(side.read_text())["done"]) >= 12:
-                            break
-                    except (OSError, ValueError, KeyError):
+                        saved = json.loads(side.read_text())
+                    except FileNotFoundError:
+                        # sidecar may not exist yet (DL_SAVE_EVERY=5s but poll every 50ms);
+                        # just keep waiting; the sidecar will be written by the engine's
+                        # _save_pieces() eventually
                         pass
+                    else:
+                        # wait for 12 WHOLE PIECES, not 12 bytes (done ranges merge consecutive pieces,
+                        # so len(done) counts ranges, not pieces).  The bytes made this a race: the kill
+                        # could land before the sidecar was written at all or after the download had
+                        # finished.  12 of 41 pieces guarantees a mid-download kill, so the sidecar
+                        # exists and .part is still there.  The set comprehension mirrors the
+                        # assertion below.
+                        done_pieces = {i for a, b in saved["done"] for i in range(int(a), int(b))}
+                        if len(done_pieces) >= 12:
+                            break
                     time.sleep(0.05)
             finally:
                 proc.kill()

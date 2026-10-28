@@ -613,6 +613,7 @@ def open_shard(path):
     """
     fh = open(path, "rb")
     mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+    fh.close()
     return mm, mm.size()
 
 

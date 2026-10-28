@@ -38,6 +38,7 @@ import setup as S  # noqa: E402
 from strata_control import vram_fit  # noqa: E402
 
 SYCL_WRAPPER = ROOT / "sycl" / "serve" / "strata-sycl.sh"
+SYCL_WRAPPER_DIRECT = ROOT / "sycl" / "serve" / "strata-sycl-direct.sh"
 SYCL_IMAGE = "strata-sycl-dev"
 SERVER = ROOT / "sycl" / "serve" / "server_intel.py"
 MOUNT = Path(os.environ.get("STRATA_SYCL_ROOT") or ROOT.parent)   # what strata-sycl.sh mounts at /work
@@ -276,7 +277,7 @@ def _model_title(model: str, args: list) -> str:
 
 def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, driver: str = "xe",
             devid: str = "", fit_notes: list | None = None, model: str = "", ctx_asked: bool = False,
-            auto_reserve: bool = False, fit: bool = True) -> dict:
+            auto_reserve: bool = False, fit: bool = True, direct_mode: bool = False) -> dict:
     """setup's config (written for its HIP path) -> the SYCL port's: the container's paths, experts streamed from the
     GGUF into VRAM (--stream-experts: the engine reads them from the GGUF and keeps what does not fit in a pinned RAM
     mirror; the VRAM reserve is the smallest that leaves the KV and the prompt buffers room - docs/INTEL.md), KV
@@ -367,7 +368,9 @@ def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, 
         else:
             args += ["--prefill", new_prefill]
     out = {k: v for k, v in cfg.items() if k not in ("lib_dirs", "env", "gpus")}   # "vision" stays: the CPU reader runs on the host
-    out.update({"backend": "sycl", "exe": str(SYCL_WRAPPER), "args": args, "sycl_root": str(MOUNT)})
+    wrapper = SYCL_WRAPPER_DIRECT if direct_mode else SYCL_WRAPPER
+    out.update({"backend": "sycl", "exe": str(wrapper), "args": args,
+                "sycl_root": str(None if direct_mode else MOUNT)})
     env = {}
     if alchemist:
         if driver == "i915":
@@ -488,7 +491,8 @@ def install(argv) -> None:
         fit_notes = []
         cfg = to_sycl(cfg, exe, real_ram, keep.get(Path(cfg_path).name, {}), sel["vram_gb"], sel["driver"],
                       sel.get("devid", ""), fit_notes=fit_notes, model=model, ctx_asked=asked_ctx,
-                      auto_reserve=not asked_reserve, fit=not split)
+                      auto_reserve=not asked_reserve, fit=not split,
+                      direct_mode=direct or os.environ.get("STRATA_SYCL_DIRECT", "") not in ("0", "", "false", "False"))
         for line in fit_notes:                              # one plain line: what was chosen and why (never a refusal)
             S.say("  " + line)
         if len(intel) > 1:                                  # pin the SYCL device(s)
@@ -539,6 +543,9 @@ def install(argv) -> None:
     S.start = start_sycl
 
     argv = list(argv)
+    direct = "--direct" in argv
+    if direct:
+        argv.remove("--direct")
     if small_card(intel[0]["vram_gb"], intel[0]["driver"]):   # the engine's own advice for a card this size
         if "--draft-vocab" not in argv:
             argv += ["--draft-vocab", "en"]             # ~110 MiB less VRAM than the default CJK subset

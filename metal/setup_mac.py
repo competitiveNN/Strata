@@ -445,7 +445,7 @@ def main(argv=None) -> int:
             S.ok(f"{s.name} already downloaded")
             continue
         S.download(fam["hf"].format(q=model) + s.name, s)
-    S.check_shards(files)
+    S.check_shards(files, {s.name: shard_sha(s.name) for s in files if shard_sha(s.name)})
     for s in files:                                    # the Unsloth files: pinned sizes and SHA-256
         if shard_sha(s.name):
             S.verify_sha256(s, *shard_sha(s.name))

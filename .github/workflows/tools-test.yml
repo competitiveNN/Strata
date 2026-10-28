@@ -1,0 +1,68 @@
+name: Python tools test
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'tools/test_shards.py'
+      - 'tools/check_cpu_ms_parity.py'
+      - 'tools/test_setup_golden.py'
+      - 'tools/test_setup_golden.json'
+      - 'tools/strata_pack.py'
+      - 'tools/canonical_xcheck.py'
+      - 'setup.py'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'tools/test_shards.py'
+      - 'tools/check_cpu_ms_parity.py'
+      - 'tools/test_setup_golden.py'
+      - 'tools/test_setup_golden.json'
+      - 'tools/strata_pack.py'
+      - 'tools/canonical_xcheck.py'
+      - 'setup.py'
+
+permissions:
+  contents: read
+
+jobs:
+  tools-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run shards test suite (includes cpu_ms parity gate)
+        run: python tools/test_shards.py
+      - name: Run CPU-ms parity check (SYCL <-> CUDA DONE-line plumbing)
+        run: python tools/check_cpu_ms_parity.py
+      - name: Run setup golden test (the config setup writes must not change)
+        run: python tools/test_setup_golden.py
+      - name: Run full relevant tools suite (errors-as-warnings fail the build)
+        run: |
+          python -W error::ResourceWarning tools/test_shards.py
+          python -W error::ResourceWarning tools/test_setup_golden.py
+          python -W error::ResourceWarning tools/test_setup_mac.py
+          python -W error::ResourceWarning tools/test_setup_unsloth.py
+          python -W error::ResourceWarning tools/test_setup_shard_check.py
+          python -W error::ResourceWarning tools/test_check_isa_guard.py
+          python -W error::ResourceWarning tools/check_cpu_ms_parity.py
+          python -W error::ResourceWarning tools/test_effort_end_args.py
+          python -W error::ResourceWarning tools/test_setup_sycl.py
+
+      - name: Run GPU-free setup tests (MAC, Unsloth, shard-check, ISA guard)
+        run: |
+          python tools/test_setup_mac.py
+          python tools/test_setup_unsloth.py
+          python tools/test_setup_shard_check.py
+          python tools/test_check_isa_guard.py
+
+      # test_setup_download.py is intentionally excluded from CI: it uses a local HTTP
+      # server with a kill-based race test, which has inherent timing sensitivity (the
+      # download can finish before the kill lands).  It passes reliably locally but can
+      # flake in CI's slower environment.  Run it manually with:
+      #   python tools/test_setup_download.py

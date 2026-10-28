@@ -2922,7 +2922,8 @@ def download(url, dst: Path, what=None):
 
 
 def whole_shard(s: Path) -> bool:
-    """A shard as long as its own tensor directory says (check_shards' test, without stopping setup)."""
+    """A shard as long as its own tensor directory says (check_shards' header/extent test, without stopping
+    setup; the complete real-byte fingerprint of a pinned shard is verify_sha256's, see check_shards)."""
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile
     try:
@@ -3247,11 +3248,14 @@ def budget_choice(model, ram, asked) -> float:
     return int(asked) if asked == int(asked) else asked
 
 
-def check_shards(shards):
-    """Every shard present and whole, or setup stops naming the file and the numbers.  Whole means as long as
-    its own tensor directory says (the header is read, the data is not): a truncated copy (--gguf-dir, a .part
-    renamed by hand, a download finished by an older setup) otherwise passes as a model file and the engine
-    fails much later, at the first tensor that runs past the end."""
+def check_shards(shards, pinned=None, own=False):
+    """Every shard present and whole, or setup stops naming the file and the numbers.  Whole means each shard's
+    own tensor directory covers its tensors (the header is read; the tensor data extent is checked from it), and --
+    when pinned size/SHA-256 identities are supplied -- a complete real-byte fingerprint check: verify_sha256 streams
+    every byte of each pinned shard and compares it to its pinned size and SHA-256, a wrong file is deleted, and the
+    finish mark remembers the pass so hashing a large shard happens once.  A truncated copy (--gguf-dir, a .part
+    renamed by hand, a download finished by an older setup) otherwise passes the header check and the engine fails
+    much later, at the first tensor that runs past the end."""
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile
     for s in shards:
@@ -3275,6 +3279,8 @@ def check_shards(shards):
             # damaged or wrong file that the engine would refuse at start ("PLE table size mismatch")
             fail(f"{s.name} is longer than its tensor: {have:,} bytes, {need:,} expected ({have - need:,} extra)",
                  f"delete {s.name} and its .done mark and run setup again")
+        if pinned and s.name in pinned:
+            verify_sha256(s, *pinned[s.name], own=own)
 
 
 def get_llama_cpp():
@@ -8456,7 +8462,7 @@ def mac_control_setup(a) -> int:
                 ok(f"{s.name} already downloaded")
                 continue
             download(fam["hf"].format(q=model) + s.name, s)
-    check_shards(files)
+    check_shards(files, fam.get("sha256", {}))
     ok("model files present")
     mmproj = None
     if vision != "none":
@@ -9441,7 +9447,7 @@ def main() -> int:
                     pass
             download(fam["hf"].format(q=model) + s.name, s)
     if not ready:
-        check_shards(shards)
+        check_shards(shards, fam.get("sha256", {}), own=bool(a.gguf_dir))
     for s in ([] if ready else shards):                # the Unsloth files: pinned sizes and SHA-256
         if s.name in fam.get("sha256", {}):
             verify_sha256(s, *fam["sha256"][s.name], own=bool(a.gguf_dir))

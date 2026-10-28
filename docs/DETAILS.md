@@ -924,8 +924,29 @@ measured. "Exact" means the 10-prompt and 4K/20K identity gate with the switch o
 | `STRATA_QUANT_GATHER=1`, `STRATA_PREFILL_GROUP_GATHER=0` | Per-row gather for the MoE input quantization; the short-prompt grouped gather off | No gain measured; keep the defaults |
 
 `STRATA_DEQUANT_WIDE` (wide dequantization of Q4_K, Q5_K, Q6_K and IQ4_XS for the prompt's dense weights) is on by default on
+`STRATA_DEQUANT_WIDE` (wide dequantization of Q4_K, Q5_K, Q6_K and IQ4_XS for the prompt's dense weights) is on by default on
 sm_86 and sm_61, bit-exact. `STRATA_DEQUANT_WIDE=0` turns it off.
 
+## CPU-expert time reporting (cpu_ms)
+
+The engine reports per-request CPU-expert decode time on its `DONE` line as `cpu_ms=<ms>` (a backward-compatible key=value).
+Server-side, `cpu_ms` is parsed as a float, surfaced in `request_timings`, and summed across segments in `request_stats`.
+The battery harness (`scripts/tp-battery.sh`) prints per-request `cpu=<ms>(<share>)` where share is `cpu_ms / predicted_ms`, plus an
+arm aggregate `== battery <tag>: cpu_ms read n/N | mean cpu_ms=.. ms | mean share ..% | mean eng_tps=..`.
+A CI gate (`tools/check_cpu_ms_parity.py`, wired into `tools/test_shards.py` as `test_cpu_ms_parity_check_passes` and run by
+`.github/workflows/tools-test.yml`) asserts the `cpu_ms` DONE-line plumbing matches byte-for-byte across the SYCL and CUDA ports
+(12 SYCL fragments, 13 CUDA fragments, 4 shared lines; 25 tests, exit 0) **and** that `serve/server.py` still recognizes `cpu_ms`
+on the DONE line, parses it as a float, surfaces it in `request_timings`, and sums it in `request_stats` (the 4 server links
+checked in `check_cpu_ms_parity.py`). These 25 tests cover both the port-to-port engine parity and the 4 server links, plus
+negative tests that prove the checker catches each break individually.
+Because CI has no GPU, the warm-arm CPU-share gate is enforced locally instead: `scripts/tp-battery.sh` with `warm=1` and
+`WARM_REQ1_CPU_MAX=<percent>` (default 0 = no gate) exits 3 when req 1's CPU share exceeds the bound - the cold-start-premium
+canary, so an arm whose warm-up did not land is never recorded as warm. `STRATA_REGIME_MIN_MBPS` likewise refuses an arm whose
+GGUF expert pages start cold.
+
+CPU-expert time is genuine GGUF-streaming work (`--stream-experts`, VRAM hits 21-27 vs CPU experts ~1.6-1.7 ms/layer-window), not
+stale-entry fallout or unnecessary eviction; `host_res` probes at steady state show 0 stale entries, with transient mid-request stale
+counts (<=~70) resolving to 0 after drain/`xcache.replace()`.
 ### RTX 20 (Turing, sm_75) kernels (opt-in)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
