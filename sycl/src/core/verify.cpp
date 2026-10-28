@@ -2525,7 +2525,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
             if (!nl.join(err)) return false;
             nl.handed = true;
         }
-        return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        const bool ok = next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        if (!ok) return false;
+        if (chain && handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
+        return ok;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
