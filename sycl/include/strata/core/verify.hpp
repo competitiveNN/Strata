@@ -431,6 +431,7 @@ private:
     int prelaunched_ = 0;               ///< prelaunch ran for a window of this size (overlapped split)
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
+    bool capturing_ = false;               ///< true while Verifier::capture() is recording a graph window; disables the shared-expert fork stream
     bool capture_commit(std::string& err);
     bool record_window(int T, dpct::queue_ptr cs, std::string &err);
     // STRATA_VERIFY_STEPPED=1 (opt-in; Arc A-series / DG2): DG2 has no usm_atomic_host_allocations, so a running
