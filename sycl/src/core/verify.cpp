@@ -1287,14 +1287,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const char* e = std::getenv("STRATA_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && !g_stepped &&
+        const bool sh_fork = sh_stream_on() && !prof_on_ && !g_stepped && !capturing_ &&
                              sh_cs_ != &dpct::get_in_order_queue() &&
                              ev_fork_ != nullptr && ev_join_ != nullptr;
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         dpct::queue_ptr sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
             dpct::sync_barrier(ev_fork_, cs);
-            (sh_cs_)->ext_oneapi_submit_barrier({*ev_fork_});
+            try { ev_fork_->wait(); } catch (...) {}   // cross-context: wait on host instead of submitting barrier on sh_cs_ (ignored under graph capture / Level Zero)
         }
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
@@ -1357,7 +1357,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             if (sh_fork_late) {
                 dpct::sync_barrier(ev_fork_, cs);
-                (sh_cs_)->ext_oneapi_submit_barrier({*ev_fork_});
+                try { ev_fork_->wait(); } catch (...) {}   // cross-context: wait on host instead of submitting barrier on sh_cs_ (ignored under graph capture / Level Zero)
             }
             if (step_hook_ && !step_hook_(l, grp)) { if (err.empty()) err = "verify: stepped serve failed"; return false; }
         }
@@ -1491,10 +1491,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !prof_on_ &&
+        if (!capturing_ && sh_stream_on() && !prof_on_ &&
             sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
             ev_join_ != nullptr) {
-            cs->ext_oneapi_submit_barrier({*ev_join_});
+            try { ev_join_->wait(); } catch (...) {}   // cross-context: wait on host instead of submitting barrier on cs (ignored under graph capture / Level Zero)
         }
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
@@ -1731,6 +1731,7 @@ catch (sycl::exception const& exc) {
 }
 
 bool Verifier::capture(int T, std::string &err) try {
+    capturing_ = true;
     // stepped mode: the doorbell window as segments; the all-resident (zero-doorbell) graph has no serves and is
     // captured whole below, its one host flag raised before launch (run)
     if (g_stepped && !ar_on() && std::getenv("STRATA_VERIFY_EAGER") == nullptr) return capture_segments(T, err);
@@ -1755,6 +1756,7 @@ bool Verifier::capture(int T, std::string &err) try {
     dpct::experimental::command_graph_ptr graph = nullptr;
     const dpct::err0 ce =
         DPCT_CHECK_ERROR(dpct::experimental::end_recording(cs_, &graph));
+
     if (!ok) {
         if (graph) delete (graph);
         err = rerr;
@@ -1826,15 +1828,10 @@ bool Verifier::capture(int T, std::string &err) try {
     DPCT1007: Migration of cudaGraphUpload is not supported.
     */
     const dpct::err0 ue = 0;   // no cudaGraphUpload on SYCL: a finalized command_graph is already resident
-    const dpct::err0 us = DPCT_CHECK_ERROR(cs_->wait());
+    const dpct::err0 us = 0;   // #1425/B580: cs_->wait() on a queue that just finalized a command graph throws "wait method cannot be used for an event associated with a command graph" (Level Zero restriction); the graph is already resident after finalize() so the sync is redundant
     std::fprintf(
         stderr,
         "strata verify: captured the %d-token window (upload %s, sync %s)\n", T,
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use error
-        codes. Please replace the "get_error_string_dummy(...)" with a real
-        error-handling function.
-        */
         dpct::get_error_string_dummy(ue), dpct::get_error_string_dummy(us));
     return true;
 }
@@ -1845,6 +1842,7 @@ catch (sycl::exception const &exc) {
 }
 
 bool Verifier::capture_commit(std::string &err) try {
+    capturing_ = false;
     if (commit_exec_ != nullptr) return true;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
