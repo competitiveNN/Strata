@@ -8437,6 +8437,9 @@ int main(int argc, char **argv) try {
         }
         strata::core::AdaptAsyncSelf asw;   // the session's choice between the two tiers (adapt_async_default.hpp)
         if (a_self && !ahomes.empty()) asw.arm();
+        std::function<bool(int)> a_pl_idle = nullptr;   // stage `st` has no window in flight: copies may queue at its gap
+        std::vector<uint8_t> a_back_due(ahomes.size(), 0), a_in_due(ahomes.size(), 0);
+        std::vector<uint64_t> a_gap_seq(ahomes.size(), 0);   // per-home: gaps seen
         auto a_flush = [&]() { // the job's copies: an event after them on every
                                // stream used, submitted now (WDDM)
             try {
@@ -8631,10 +8634,64 @@ int main(int argc, char **argv) try {
           std::exit(1);
         }
         };
+        // step 1's copies back (D2H) from home st's cache, queued at its gap
+        auto a_back = [&](int st) {
+            bool any = false;
+            {
+                const strata::core::OnDevice on(ahomes[(size_t) st].dev);
+                for (const ASwap& w : aswaps)
+                    if (w.home == st && w.exchange) {
+                        if (!src.stage_exchange(w.layer, w.in, w.out, w.j)) { a_err = true; return; }
+                        any = true;
+                    }
+            }
+            if (any) a_flush();
+        };
+        // step 2's copies in (H2D) to home st, queued at its gap once the job has read the sources
+        auto a_in = [&](int st) {
+            bool any = false;
+            for (const ASwap& w : aswaps)
+                if (w.home == st && !w.exchange) {
+                    AHome& h = ahomes[(size_t) st];
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer);
+                    const uint8_t* b = src.pinned(w.layer, w.in) ? src.resident_blob(w.layer, w.in) : nullptr;
+                    if (b == nullptr) {
+                        uint8_t* bb = src.exchange_buffer(a_cap + w.j);
+                        if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) { a_err = true; continue; }
+                        b = bb;
+                    }
+                    const strata::core::OnDevice on(h.dev);
+                    if (const dpct::err0 e = DPCT_CHECK_ERROR(h.stream->memcpy(
+                            h.cache->device_slot(w.slot), b, nb)); e != 0) {
+                        std::fprintf(stderr,
+                                     "strata serve: adaptive tier: copy of layer %d into slot %d (SYCL%d) failed: %s\n",
+                                     (int) w.layer, (int) w.slot, h.dev, dpct::get_error_string_dummy(e));
+                        a_err = true;
+                    }
+                    any = true;
+                }
+            if (any) a_flush();
+        };
+        // an event after the copies just queued on home `st`'s stream, submitted now (WDDM)
+        auto a_gap = [&](int st) {
+            if (!a_pl_idle || st < 0 || st >= (int) ahomes.size() || !a_pl_idle(st)) return;
+            ++a_gap_seq[(size_t) st];
+            if (a_back_due[(size_t) st]) {
+                a_back_due[(size_t) st] = 0;
+                a_back(st);
+            }
+            if (a_in_due[(size_t) st] && ajob->idle()) {   // once the job has read the sources
+                a_in_due[(size_t) st] = 0;
+                a_in(st);
+            }
+        };
         // between windows: `drain` finishes the round in flight and starts none.  False when a copy failed.
         auto adapt_tick = [&](bool drain) -> bool {
             if (!ajob) return true;
             if (!drain) ++a_win;   // one tick per window
+            const bool pl = (bool) a_pl_idle;
+            if (pl)
+                for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
             for (;;) {
                 if (a_err.load()) return false;
                 switch (astate) {
@@ -8654,6 +8711,16 @@ int main(int argc, char **argv) try {
                 case AState::CopyBack: {   // step 2: the evicted experts leave the GPU's plan
                     if (!a_ready(drain)) return true;
                     if (a_err.load()) return false;
+                    if (pl) {   // --adapt-async: copies wait for their card's gap (a window in flight would block
+                        // the driver); set due flags and let a_gap queue them at the next idle tick
+                        for (const ASwap& w : aswaps) {
+                            if (w.exchange) a_back_due[(size_t) w.home] = 1;
+                            else a_in_due[(size_t) w.home] = 1;
+                        }
+                        if (drain) for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
+                        return true;
+                    }
+                    // blocking tier (no pipeline): do copies immediately, as before
                     size_t k = 0;
                     for (size_t i = 0; i < aswaps.size(); ++i) {
                         const ASwap w = aswaps[i];
@@ -11167,6 +11234,9 @@ int main(int argc, char **argv) try {
                 std::thread pl_adapt_thr;
                 std::atomic<bool> pl_adapt_done{true};
                 bool pl_adapt_ok = true;
+                // --adapt-async: the asynchronous tier beside the windows (see adapt_tick).  A stage is idle when neither
+                // of its verifiers has a window in flight (a commit or a snapshot copy waits on nothing of the host's)
+                if (ajob) a_pl_idle = [&](int st) { return !stage_ver_p(st, 0).in_flight() && !stage_ver_p(st, 1).in_flight(); };
                 // an error ends the engine, as the serial loop's do: every GPU wait is released first (#267), so no
                 // window in flight keeps spinning on a flag nobody raises, and the tier's thread can finish
                 auto die = [&](const std::string& m) -> int {
