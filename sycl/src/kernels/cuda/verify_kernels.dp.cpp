@@ -1592,6 +1592,41 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 }
 #endif
 
+namespace {
+// grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.
+// The test is on the bits (exponent all ones), so fast-math cannot fold it away.
+__dpct_inline__ void logits_nonfinite_kernel(const float* logits, int n, int per_block,
+                                              uint32_t* flags) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int row = item_ct1.get_group(1);
+    const int b = item_ct1.get_group(0);
+    const int lo = b * per_block;
+    const int hi = n < lo + per_block ? n : lo + per_block;
+    int bad = 0;
+    for (int v = lo + item_ct1.get_local_id(2); v < hi; v += item_ct1.get_local_range(2))
+        bad |= (reinterpret_cast<const uint32_t*>(logits)[(size_t) row * n + v] & 0x7f800000u) ==
+               0x7f800000u;
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    if (item_ct1.get_local_id(2) == 0)
+        flags[(size_t) row * kNonfiniteBlocks + b] = bad ? 1u : 0u;
+}
+}  // namespace
+
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    const int per_block = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks;
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+    strata::q_of(stream)
+        ->parallel_for<dpct_kernel_name<class logits_nonfinite_kernel_9a1b2c3d>>(
+            sycl::nd_range<3>(sycl::range(1, kNonfiniteBlocks, n_rows) * sycl::range(1, 1, 256),
+                              sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                logits_nonfinite_kernel(logits, n, per_block, flags);
+            });
+    check("logits_nonfinite_rows");
+}
+
 bool multi_block_head_ops() {
 #if defined(__HIPCC__)
     return false;
@@ -2557,6 +2592,104 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
                 });
     }
     check("wait_flag_ge");
+}
+
+// ---- STRATA_SPLIT_OVERLAP=1: per-layer split overlap (CUDA has this; SYCL did not)
+// The overlapped split lets stage k+1's graph launch while stage k still runs,
+// so the host never syncs between stages.  Gate: stages must be on DIFFERENT
+// devices, hand-off flags must be set via set_handoff_flags().
+namespace {
+__dpct_inline__ void wait_handoff_kernel(const volatile uint32_t *flag,
+                                         uint32_t value, uint32_t spin_max,
+                                         volatile uint32_t *err) {
+    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+    /*
+    DPCT1078: Consider replacing memory_order::acq_rel with
+    memory_order::seq_cst for correctness if strong memory order restrictions
+    are needed.
+    */
+    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+    if (strata::sys_load(flag) < value) {   // gave up within spin budget
+        if (err != nullptr) *(volatile uint32_t *) err = 1u;
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+    }
+}
+}  // namespace
+
+void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err,
+                  unsigned long long timeout_ns, void* stream) {
+    const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class wait_handoff_kernel_8c3a44>>(
+                sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    wait_handoff_kernel(flag, value, spin_max, err);
+                });
+    }
+    check("wait_handoff");
+}
+
+namespace {
+__dpct_inline__ void handoff_publish_kernel(float *dst, const float *__restrict__ a, int64_t na,
+                                            const float *__restrict__ b, int64_t nb,
+                                            const float *__restrict__ c, int64_t nc,
+                                            volatile uint32_t *counter, volatile uint32_t *flag,
+                                            const volatile uint32_t *drop) {
+    const int64_t n = na + nb + nc;
+    volatile float *const out = dst;
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int64_t gid = (int64_t) item.get_group(0) * item.get_group_range(0) + item.get_local_id(0);
+    const int64_t stride = (int64_t) item.get_group_range(0) * item.get_local_range(0);
+    for (int64_t i = gid; i < n; i += stride)
+        out[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nc];
+    /*
+    DPCT1078: Consider replacing memory_order::acq_rel with
+    memory_order::seq_cst for correctness if strong memory order restrictions
+    are needed.
+    */
+    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+    item.barrier(sycl::access::fence_space::local_space);
+    if (item.get_local_id(0) == 0 && item.get_local_id(1) == 0 && item.get_local_id(2) == 0) {
+        const uint32_t prev =
+            dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
+                const_cast<uint32_t *>(counter), 1u);
+        if (prev == item.get_group_range(0) - 1) {   // every block's payload is out
+            *counter = 0u;
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            if (drop == nullptr || strata::sys_load(drop) == 0u) {   // test hook: lost publish
+                *(volatile uint32_t *) flag = 1u;
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            }
+        }
+    }
+}
+}  // namespace
+
+void handoff_publish(float *dst, const float *a, int64_t na, const float *b, int64_t nb,
+                     const float *c, int64_t nc, uint32_t *counter, uint32_t *flag, void *stream,
+                     const uint32_t *drop) {
+    const int64_t n = na + nb + nc;
+    if (n <= 0 || dst == nullptr || counter == nullptr || flag == nullptr) {
+        std::fprintf(stderr, "handoff_publish: invalid arguments\n");
+        std::exit(1);
+    }
+    const int64_t nb256 = (n + 255) / 256;
+    const int blocks = (int) (nb256 < 64 ? nb256 : 64);
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class handoff_publish_kernel_2f9e1b>>(
+                sycl::nd_range<3>(sycl::range(blocks, 1, 1), sycl::range(256, 1, 1)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    handoff_publish_kernel(dst, a, na, b, nb, c, nc, counter, flag, drop);
+                });
+    }
+    check("handoff_publish");
 }
 
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,

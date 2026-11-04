@@ -312,6 +312,31 @@ def install_narrator():
     S.narrate_start = narrate_start
 
 
+def install_gpu_choice():
+    """The SYCL port's GPU choice: `--gpu` as ONEAPI_DEVICE_SELECTOR, not CUDA_VISIBLE_DEVICES.
+
+    serve/server.py's child_env knows CUDA and HIP only: the config's "gpu" reaches the engine as
+    CUDA_VISIBLE_DEVICES (or HIP's), which the Intel runtime does not read - the Level-Zero device comes from
+    ONEAPI_DEVICE_SELECTOR.  Without it a run script's `--gpu 1` ran on card 0: the flag was parsed into the
+    config and then dropped on the way to the engine.  One card: level_zero:<n> (dev_mgr puts the default
+    selector's device first, so N is card N); several, a layer split: level_zero:*, the runtime keeping them all
+    visible as sycl/setup_intel.py writes for a split.  child_env applies the config's own "env" block after its
+    GPU variables, so this runs last and the card asked for at start wins over the selector setup wrote."""
+    child_env = S.child_env
+
+    def child_env_intel(cfg: dict, *, offline: bool = False) -> dict:
+        env = child_env(cfg, offline=offline)
+        if str(cfg.get("backend") or "").strip().lower() != "sycl":
+            return env
+        gpus = S.gpu_list(cfg)
+        if not gpus:
+            return env
+        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:*" if len(gpus) > 1 else f"level_zero:{gpus[0]}"
+        return env
+
+    S.child_env = child_env_intel
+
+
 def top_logprobs(req: dict):
     """The K for the engine's logprobs=K, or None when the request did not ask (OpenAI: logprobs=true, top_logprobs
     0..20; the legacy completions form, logprobs=N, is taken as N)."""
@@ -354,4 +379,5 @@ if __name__ == "__main__":
     install_narrator()
     install_switcher(sys.argv[1:])
     install_logprobs()
+    install_gpu_choice()
     sys.exit(S.main())

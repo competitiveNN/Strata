@@ -2416,6 +2416,16 @@ struct PeTimer {
         dpct::select_device(prev);
     }
 };
+
+int64_t prefill_layer_limit_s(int64_t tokens) {
+    static const int64_t asked = [] {
+        const char* e = std::getenv("STRATA_PREFILL_LAYER_S");
+        return e ? std::atoll(e) : -1;
+    }();
+    if (asked >= 0) return asked;
+    return std::min<int64_t>(3600, 60 + std::max<int64_t>(tokens, 0) / 4);
+}
+
 }  // namespace
 
 bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
@@ -3075,6 +3085,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
+            // #29: this layer is allowed the time its expert stream needs (prefill_layer_limit_s) instead of the
+            // watchdog's bare 60 s: a cold chunk's first layer streams every expert it routes to over PCIe and is
+            // still moving.  The next layer's beat drops back to the ordinary limit.
+            core::progress_allow(prefill_layer_limit_s(T));
             const core::LayerView v(*m.wt, l);
             if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
