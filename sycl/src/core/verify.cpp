@@ -1680,10 +1680,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
-    // Chunked layer execution (B580/BMG-G21): after every STRATA_VERIFY_CHUNK_LAYERS layers,
-    // drain the queue so the Level Zero driver never holds a whole window's kernels at once.
-    // 0 or unset = whole window (no chunking).  Use ext_oneapi_empty() polling (not cs->wait(),
-    // which can itself trigger device lost on BMG-G21).
+    // Chunked window execution (B580/BMG-G21): after every STRATA_VERIFY_CHUNK_LAYERS layers,
+    // synchronize the queue with cs->wait() so the Level Zero driver never holds a whole
+    // window's kernels at once.  0 or unset = whole window (no chunking).
     static const int chunk_layers = [] {
         const char* v = std::getenv("STRATA_VERIFY_CHUNK_LAYERS");
         return v ? std::atoi(v) : 0;
@@ -1708,18 +1707,32 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 ++layers_in_chunk;
                 if (layers_in_chunk >= chunk_layers) {
                     layers_in_chunk = 0;
-                    for (int _i = 0; _i < 10000; ++_i) {
-                        if (cs->ext_oneapi_empty()) break;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    try {
+                        cs->wait();
+                    } catch (std::exception const &e) {
+                        std::string qdev = "<unknown>";
+                        try { qdev = cs->get_device().get_info<sycl::info::device::name>(); } catch (...) {}
+                        std::fprintf(stderr, "strata verify: chunk sync: the queue wait failed on verifier device %d (queue device: %s): %s\n",
+                                     device_, qdev.c_str(), e.what());
+                        std::fflush(stderr);
+                        err = std::string("verify: chunk sync: ") + e.what();
+                        return false;
                     }
                 }
             }
         }
     // Drain any remaining layers in the final partial chunk before the head runs.
     if (chunk_layers > 0 && layers_in_chunk > 0) {
-        for (int _i = 0; _i < 10000; ++_i) {
-            if (cs->ext_oneapi_empty()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        try {
+            cs->wait();
+        } catch (std::exception const &e) {
+            std::string qdev = "<unknown>";
+            try { qdev = cs->get_device().get_info<sycl::info::device::name>(); } catch (...) {}
+            std::fprintf(stderr, "strata verify: chunk sync (final): the queue wait failed on verifier device %d (queue device: %s): %s\n",
+                         device_, qdev.c_str(), e.what());
+            std::fflush(stderr);
+            err = std::string("verify: chunk sync (final): ") + e.what();
+            return false;
         }
         layers_in_chunk = 0;
     }
@@ -2520,62 +2533,68 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (no_host && std::getenv("STRATA_VERIFY_DEBUG") != nullptr) {   // SYCL port: what the window left behind
-        const int Gd = groups_[T] > 0 ? groups_[T] : 1;
-        std::vector<uint32_t> sk((size_t) Gd, 0);
-        std::vector<int32_t> id0((size_t) ss.k, 0);
-        std::vector<int32_t> res0((size_t) 16, 0);
-        cs_->memcpy(sk.data(), skip_, sk.size() * 4).wait();
-        cs_->memcpy(id0.data(), ids_, id0.size() * 4).wait();
-        cs_->memcpy(res0.data(), hits_.d_res, res0.size() * 4).wait();
-        std::fprintf(stderr, "verify dbg: window T=%d: host seq=%u (expected %lld), skip[]=", T, *(volatile uint32_t*) h_seq_,
-                     (long long) ((le_ - lb_) * Gd));
-        for (int i = 0; i < Gd; ++i) std::fprintf(stderr, " %u", sk[(size_t) i]);
-        std::vector<float> w0((size_t) ss.k, 0.f);
-        cs_->memcpy(w0.data(), w_, w0.size() * 4).wait();
-        std::fprintf(stderr, "; layer-0 weights:");
-        for (size_t i = 0; i < w0.size(); ++i) std::fprintf(stderr, " %.3g", w0[i]);
-        std::fprintf(stderr, "; layer-0 ids:");
-        for (size_t i = 0; i < id0.size(); ++i) std::fprintf(stderr, " %d", id0[i]);
-        std::fprintf(stderr, "; d_res[0..15]:");
-        for (size_t i = 0; i < res0.size(); ++i) std::fprintf(stderr, " %d", res0[i]);
-        std::fprintf(stderr, "; out[0..3]: %d %d %d %d\n", ((volatile int32_t*) h_out_)[0], ((volatile int32_t*) h_out_)[1],
-                     ((volatile int32_t*) h_out_)[2], ((volatile int32_t*) h_out_)[3]);
-        auto stat = [&](const char* what, const float* dev, size_t n) {   // token 0's vector: where do the zeros begin?
-            std::vector<float> v(n, 0.f);
-            cs_->memcpy(v.data(), dev, n * 4).wait();
-            double sum = 0, mx = 0; size_t nonfinite = 0;
-            for (float x : v) { if (!std::isfinite(x)) { ++nonfinite; continue; } sum += std::fabs(x); mx = std::max(mx, (double) std::fabs(x)); }
-            std::fprintf(stderr, "verify dbg:   %-8s n=%zu mean|.|=%.4g max|.|=%.4g nonfinite=%zu first4=%g %g %g %g\n", what, n,
-                         sum / (double) n, mx, nonfinite, v[0], v[1], v[2], v[3]);
-        };
-        if (dbgR_) {
-            const size_t N = (size_t) g.n_embd;
-            std::vector<float> r((size_t) g.n_layers * N), m((size_t) g.n_layers * N);
-            cs_->memcpy(r.data(), dbgR_, r.size() * 4).wait();
-            cs_->memcpy(m.data(), dbgM_, m.size() * 4).wait();
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                double sr = 0, sm = 0; size_t nr = 0, nm = 0;
-                for (size_t i = 0; i < N; ++i) {
-                    const float x = r[(size_t) l * N + i], y = m[(size_t) l * N + i];
-                    if (std::isfinite(x)) sr += std::fabs(x); else ++nr;
-                    if (std::isfinite(y)) sm += std::fabs(y); else ++nm;
+        try {
+            const int Gd = groups_[T] > 0 ? groups_[T] : 1;
+            std::vector<uint32_t> sk((size_t) Gd, 0);
+            std::vector<int32_t> id0((size_t) ss.k, 0);
+            std::vector<int32_t> res0((size_t) 16, 0);
+            if (skip_) cs_->memcpy(sk.data(), skip_, sk.size() * 4).wait();
+            if (ids_) cs_->memcpy(id0.data(), ids_, id0.size() * 4).wait();
+            if (hits_.d_res) cs_->memcpy(res0.data(), hits_.d_res, res0.size() * 4).wait();
+            std::fprintf(stderr, "verify dbg: window T=%d: host seq=%u (expected %lld), skip[]=", T,
+                         *(volatile uint32_t*) h_seq_, (long long) ((le_ - lb_) * Gd));
+            for (int i = 0; i < Gd; ++i) std::fprintf(stderr, " %u", sk[(size_t) i]);
+            std::vector<float> w0((size_t) ss.k, 0.f);
+            if (w_) cs_->memcpy(w0.data(), w_, w0.size() * 4).wait();
+            std::fprintf(stderr, "; layer-0 weights:");
+            for (size_t i = 0; i < w0.size(); ++i) std::fprintf(stderr, " %.3g", w0[i]);
+            std::fprintf(stderr, "; layer-0 ids:");
+            for (size_t i = 0; i < id0.size(); ++i) std::fprintf(stderr, " %d", id0[i]);
+            std::fprintf(stderr, "; d_res[0..15]:");
+            for (size_t i = 0; i < res0.size(); ++i) std::fprintf(stderr, " %d", res0[i]);
+            std::fprintf(stderr, "; out[0..3]: %d %d %d %d\n", ((volatile int32_t*) h_out_)[0],
+                         ((volatile int32_t*) h_out_)[1], ((volatile int32_t*) h_out_)[2],
+                         ((volatile int32_t*) h_out_)[3]);
+            auto stat = [&](const char* what, const float* dev, size_t n) {
+                std::vector<float> v(n, 0.f);
+                if (dev) cs_->memcpy(v.data(), dev, n * 4).wait();
+                double sum = 0, mx = 0; size_t nonfinite = 0;
+                for (float x : v) { if (!std::isfinite(x)) { ++nonfinite; continue; } sum += std::fabs(x); mx = std::max(mx, (double) std::fabs(x)); }
+                std::fprintf(stderr, "verify dbg:   %-8s n=%zu mean|.|=%.4g max|.|=%.4g nonfinite=%zu first4=%g %g %g %g\n",
+                             what, n, sum / (double) n, mx, nonfinite, v[0], v[1], v[2], v[3]);
+            };
+            if (dbgR_) {
+                const size_t N = (size_t) g.n_embd;
+                std::vector<float> r((size_t) g.n_layers * N), m((size_t) g.n_layers * N);
+                if (dbgR_) cs_->memcpy(r.data(), dbgR_, r.size() * 4).wait();
+                if (dbgM_) cs_->memcpy(m.data(), dbgM_, m.size() * 4).wait();
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    double sr = 0, sm = 0; size_t nr = 0, nm = 0;
+                    for (size_t i = 0; i < N; ++i) {
+                        const float x = r[(size_t) l * N + i], y = m[(size_t) l * N + i];
+                        if (std::isfinite(x)) sr += std::fabs(x); else ++nr;
+                        if (std::isfinite(y)) sm += std::fabs(y); else ++nm;
+                    }
+                    std::fprintf(stderr, "verify dbg:   layer %2lld %s  R mean|.|=%.4g nonfinite=%zu   mixed mean|.|=%.4g nonfinite=%zu\n",
+                                 (long long) l, is_qsa_layer(g, l) ? "QSA" : "GDN", sr / N, nr, sm / N, nm);
                 }
-                std::fprintf(stderr, "verify dbg:   layer %2lld %s  R mean|.|=%.4g nonfinite=%zu   mixed mean|.|=%.4g nonfinite=%zu\n",
-                             (long long) l, is_qsa_layer(g, l) ? "QSA" : "GDN", sr / N, nr, sm / N, nm);
             }
+            {   // the device plan of the last layer group and the MoE parts it produced (token 0)
+                std::vector<int32_t> pc(4, 0);
+                if (plan_) cs_->memcpy(pc.data(), plan_, 16).wait();
+                std::fprintf(stderr, "verify dbg:   plan (last layer, grp 0): groups=%d entries=%d pcie=%d\n", pc[0], pc[1], pc[2]);
+            }
+            stat("parts_", parts_, (size_t) ss.k * g.n_embd);
+            stat("hit_out_", hit_out_, (size_t) ss.k * g.n_embd);
+            stat("shared_", shared_, (size_t) g.n_embd);
+            stat("emb_", emb_, (size_t) g.n_embd);
+            stat("ple_", ple_, (size_t) g.n_embd);
+            stat("R_", R_, (size_t) g.n_embd);
+            stat("mixed_", mixed_, (size_t) g.n_embd);
+        } catch (std::exception const &e) {
+            std::fprintf(stderr, "strata verify: debug dump failed: %s (continuing)\n", e.what());
+            std::fflush(stderr);
         }
-        {   // the device plan of the last layer group and the MoE parts it produced (token 0)
-            std::vector<int32_t> pc(4, 0);
-            cs_->memcpy(pc.data(), plan_, 16).wait();
-            std::fprintf(stderr, "verify dbg:   plan (last layer, grp 0): groups=%d entries=%d pcie=%d\n", pc[0], pc[1], pc[2]);
-        }
-        stat("parts_", parts_, (size_t) ss.k * g.n_embd);
-        stat("hit_out_", hit_out_, (size_t) ss.k * g.n_embd);
-        stat("shared_", shared_, (size_t) g.n_embd);
-        stat("emb_", emb_, (size_t) g.n_embd);
-        stat("ple_", ple_, (size_t) g.n_embd);
-        stat("R_", R_, (size_t) g.n_embd);
-        stat("mixed_", mixed_, (size_t) g.n_embd);
     }
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -2637,16 +2656,23 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // Prevents #879 non-finite logits from ending requests on BMG-G21 where bf16
     // intermediate values can overflow.  Host-side copy/fix/copy-back per window.
     if (head_logits_ != nullptr && n_vocab_ > 0) {
-        std::vector<float> h((size_t) T * (size_t) n_vocab_);
-        dpct::get_in_order_queue().memcpy(h.data(), head_logits_, h.size() * 4).wait();
-        size_t fixed = 0;
-        for (size_t i = 0; i < h.size(); ++i)
-            if (!std::isfinite(h[i])) { h[i] = -1e30f; ++fixed; }
-        if (fixed > 0) {
-            dpct::get_in_order_queue().memcpy(head_logits_, h.data(), h.size() * 4).wait();
-            // Reset non-finite flags so note_nonfinite() doesn't end the request.
-            if (m_nf_ != nullptr)
-                std::memset(m_nf_, 0, (size_t) T * (size_t) strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+        try {
+            std::vector<float> h((size_t) T * (size_t) n_vocab_);
+            if (h.data() != nullptr) {
+                dpct::get_in_order_queue().memcpy(h.data(), head_logits_, h.size() * 4).wait();
+                size_t fixed = 0;
+                for (size_t i = 0; i < h.size(); ++i)
+                    if (!std::isfinite(h[i])) { h[i] = -1e30f; ++fixed; }
+                if (fixed > 0) {
+                    dpct::get_in_order_queue().memcpy(head_logits_, h.data(), h.size() * 4).wait();
+                    // Reset non-finite flags so note_nonfinite() doesn't end the request.
+                    if (m_nf_ != nullptr)
+                        std::memset(m_nf_, 0, (size_t) T * (size_t) strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+                }
+            }
+        } catch (std::exception const &e) {
+            std::fprintf(stderr, "strata verify: head-logit sanitization failed: %s (continuing)\n", e.what());
+            std::fflush(stderr);
         }
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
@@ -4232,15 +4258,22 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     // SYCL port: sanitize head logits to replace NaN/Inf with safe values before sampling.
     if (head_logits_ != nullptr && n_vocab_ > 0) {
-        std::vector<float> h((size_t) T * (size_t) n_vocab_);
-        dpct::get_in_order_queue().memcpy(h.data(), head_logits_, h.size() * 4).wait();
-        size_t fixed = 0;
-        for (size_t i = 0; i < h.size(); ++i)
-            if (!std::isfinite(h[i])) { h[i] = -1e30f; ++fixed; }
-        if (fixed > 0) {
-            dpct::get_in_order_queue().memcpy(head_logits_, h.data(), h.size() * 4).wait();
-            if (m_nf_ != nullptr)
-                std::memset(m_nf_, 0, (size_t) T * (size_t) strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+        try {
+            std::vector<float> h((size_t) T * (size_t) n_vocab_);
+            if (h.data() != nullptr) {
+                dpct::get_in_order_queue().memcpy(h.data(), head_logits_, h.size() * 4).wait();
+                size_t fixed = 0;
+                for (size_t i = 0; i < h.size(); ++i)
+                    if (!std::isfinite(h[i])) { h[i] = -1e30f; ++fixed; }
+                if (fixed > 0) {
+                    dpct::get_in_order_queue().memcpy(head_logits_, h.data(), h.size() * 4).wait();
+                    if (m_nf_ != nullptr)
+                        std::memset(m_nf_, 0, (size_t) T * (size_t) strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+                }
+            }
+        } catch (std::exception const &e) {
+            std::fprintf(stderr, "strata verify: head-logit sanitization (pl_finish) failed: %s (continuing)\n", e.what());
+            std::fflush(stderr);
         }
     }
     note_nonfinite(T, nullptr);
