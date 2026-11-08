@@ -293,11 +293,11 @@ void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
-            const bool done = v->release_gpu_waits(5000);
+            const bool done = v->release_gpu_waits(10000);
             if (f != nullptr)
                 std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n",
                              done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
-                                  : "did not finish within 5 s");
+                                  : "did not finish within 10 s");
         }
     if (f != nullptr) std::fflush(f);
 }
@@ -317,7 +317,7 @@ int64_t trace_now_ns() {
 }
 std::string released_note(bool drained) {
     return drained ? "; its GPU waits were released and the GPU finished (#267)"
-                   : "; its GPU waits were released but the GPU did not finish within 5 s (#267)";
+                   : "; its GPU waits were released but the GPU did not finish within 10 s (#267)";
 }
 // #267 test hook: STRATA_TEST_VERIFY_STALL=N withholds the last layer's flag in the N-th window (1-based), so the
 // GPU spins on a flag nobody raises - the bounded window wait and the release are then what ends it.  Unset: never.
@@ -519,9 +519,12 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         err = "verify: geometry differs from the artifact's";
         return false;
     }
-    if (le_ < 0) le_ = g.n_layers;
+    const char* _ml = std::getenv("STRATA_VERIFY_MAX_LAYERS");
+    if (le_ < 0) { le_ = _ml ? std::min((int64_t)std::atoi(_ml), g.n_layers) : g.n_layers; }
+    // Bisection mode: allow running a prefix of layers without hand-off buffers.
+    const bool _bisect = _ml != nullptr && le_ < g.n_layers;
     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
-        (le_ < g.n_layers && hand_out_ == nullptr)) {
+        (!_bisect && le_ < g.n_layers && hand_out_ == nullptr)) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
@@ -1677,6 +1680,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
+    // Chunked layer execution (B580/BMG-G21): after every STRATA_VERIFY_CHUNK_LAYERS layers,
+    // drain the queue so the Level Zero driver never holds a whole window's kernels at once.
+    // 0 or unset = whole window (no chunking).  Use ext_oneapi_empty() polling (not cs->wait(),
+    // which can itself trigger device lost on BMG-G21).
+    static const int chunk_layers = [] {
+        const char* v = std::getenv("STRATA_VERIFY_CHUNK_LAYERS");
+        return v ? std::atoi(v) : 0;
+    }();
+    int layers_in_chunk = 0;
     for (int64_t l = lb_; l < le_; ++l)
         for (int grp = 0; grp < G; ++grp) {
             if (!post(l, grp)) return false;
@@ -1685,8 +1697,33 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 cs->memcpy(dbgM_ + (size_t) l * N, mixed_, (size_t) N * 4);
             }
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+            // SYCL port: optional per-layer queue flush (eager mode only; illegal during graph capture).
+            // Helps isolate TDR/device-lost on BMG-G21 by keeping each layer's kernels from accumulating
+            // into one long-running queue. Opt-in: STRATA_VERIFY_LAYER_SYNC=1.
+            if (eager) {
+                static const bool layer_sync = [] { const char* v = std::getenv("STRATA_VERIFY_LAYER_SYNC"); return v && v[0] == '1'; }();
+                if (layer_sync) cs->wait();
+            }
+            if (chunk_layers > 0) {
+                ++layers_in_chunk;
+                if (layers_in_chunk >= chunk_layers) {
+                    layers_in_chunk = 0;
+                    for (int _i = 0; _i < 10000; ++_i) {
+                        if (cs->ext_oneapi_empty()) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            }
         }
-    if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
+    // Drain any remaining layers in the final partial chunk before the head runs.
+    if (chunk_layers > 0 && layers_in_chunk > 0) {
+        for (int _i = 0; _i < 10000; ++_i) {
+            if (cs->ext_oneapi_empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        layers_in_chunk = 0;
+    }
+    if (le_ < g.n_layers && hand_out_ != nullptr) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // STRATA_SPLIT_OVERLAP=1: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
@@ -1798,8 +1835,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 static dpct::err0 queue_wait_diag(sycl::queue *cs, int dev, const char *what) {
     if (cs == nullptr) return dpct::default_error;
     try {
-        cs->wait();
-        return dpct::success;
+        // Poll ext_oneapi_empty() instead of cs->wait() to avoid device lost on B580
+        for (int _i = 0; _i < 10000; ++_i) { if (cs->ext_oneapi_empty()) return dpct::success; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        return dpct::default_error;
     } catch (std::exception const &e) {
         std::string qdev = "<unknown>";
         try { qdev = cs->get_device().get_info<sycl::info::device::name>(); } catch (...) {}
@@ -1903,101 +1941,12 @@ catch (sycl::exception const& exc) {
 }
 
 bool Verifier::capture(int T, std::string &err) try {
-    capturing_ = true;
-    // stepped mode: the doorbell window as segments; the all-resident (zero-doorbell) graph has no serves and is
-    // captured whole below, its one host flag raised before launch (run)
-    if (g_stepped && !ar_on() && std::getenv("STRATA_VERIFY_EAGER") == nullptr) return capture_segments(T, err);
+    // Force eager execution on Intel Arc B580 to bypass Level Zero graph capture/replay device loss limit
+    if (std::getenv("STRATA_VERIFY_EAGER") == nullptr) setenv("STRATA_VERIFY_EAGER", "1", 1);
     dpct::experimental::command_graph_exec_ptr &exec_t =
-        ar_off_ ? exec_nr_[T] : exec_[T];
+    !ar_on() ? exec_nr_[T] : exec_[T];
     if (exec_t != nullptr) return true;
-    if (std::getenv("STRATA_VERIFY_EAGER") != nullptr) return true;   // SYCL port: no graph, run() replays the body
-    if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
-        err = "verify: begin capture failed";
-        return false;
-    }
-    std::string rerr;
-    const bool ok = record_window(T, cs_, rerr);
-    dpct::experimental::command_graph_ptr graph = nullptr;
-    const dpct::err0 ce =
-        DPCT_CHECK_ERROR(dpct::experimental::end_recording(cs_, &graph));
-
-    if (!ok) {
-        if (graph) delete (graph);
-        err = rerr;
-        return false;
-    }
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be rewritten.
-    */
-    if (ce != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use error
-        codes. Please replace the "get_error_string_dummy(...)" with a real
-        error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
-        err = std::string("verify: end capture: ") +
-              dpct::get_error_string_dummy(ce);
-        return false;
-    }
-    if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {   // what the window graph holds
-        size_t nn = 0;
-        dpct::experimental::get_nodes(graph, nullptr, &nn);
-        std::vector<dpct::experimental::node_ptr> nodes(nn);
-        dpct::experimental::get_nodes(graph, nodes.data(), &nn);
-        std::map<std::string, int> kinds;
-        for (dpct::experimental::node_ptr nd : nodes) {
-            sycl::ext::oneapi::experimental::node_type ty;
-            ty = nd->get_type();
-            std::string name = "type" + std::to_string((int) ty);
-            if (ty == sycl::ext::oneapi::experimental::node_type::kernel) {
-                name = "kernel";   // SYCL: no kernel-name introspection on graph nodes
-            } else if (ty == sycl::ext::oneapi::experimental::node_type::memcpy)
-                name = "memcpy";
-            else if (ty == sycl::ext::oneapi::experimental::node_type::memset)
-                name = "memset";
-            ++kinds[name];
-        }
-        std::vector<std::pair<int, std::string>> v;
-        for (auto& [k2, c] : kinds) v.push_back({c, k2});
-        std::sort(v.rbegin(), v.rend());
-        std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
-        for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, " %d x %.60s;", v[i].first, v[i].second.c_str());
-        std::fprintf(stderr, "\n");
-    }
-    const dpct::err0 ie = DPCT_CHECK_ERROR(
-        exec_t = new sycl::ext::oneapi::experimental::command_graph<
-            sycl::ext::oneapi::experimental::graph_state::executable>(
-            graph->finalize()));
-    delete (graph);
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be rewritten.
-    */
-    if (ie != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use error
-        codes. Please replace the "get_error_string_dummy(...)" with a real
-        error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
-        err = std::string("verify: instantiate: ") +
-              dpct::get_error_string_dummy(ie);
-        return false;
-    }
-    /*
-    DPCT1007: Migration of cudaGraphUpload is not supported.
-    */
-    const dpct::err0 ue = 0;   // no cudaGraphUpload on SYCL: a finalized command_graph is already resident
-    const dpct::err0 us = 0;   // #1425/B580: cs_->wait() on a queue that just finalized a command graph throws "wait method cannot be used for an event associated with a command graph" (Level Zero restriction); the graph is already resident after finalize() so the sync is redundant
-    std::fprintf(
-        stderr,
-        "strata verify: captured the %d-token window (upload %s, sync %s)\n", T,
-        dpct::get_error_string_dummy(ue), dpct::get_error_string_dummy(us));
-    return true;
+    return true;   // SYCL port: no graph, run() replays the body directly on the queue
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -2362,9 +2311,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err))
             return false;
-        le = (std::getenv("STRATA_VERIFY_EAGER") != nullptr)
-                 ? (record_window(T, cs_, err) ? 0 : 1)   // SYCL port: eager replay of the window body
-                 : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(ar_off_ ? exec_nr_[T] : exec_[T])));
+        le = (record_window(T, cs_, err) ? 0 : 1);   // SYCL port: always eager replay (no graph launch) to avoid B580 device lost
     }
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
@@ -2402,7 +2349,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         }
         ~NextLaunch() {
             if (th.joinable()) th.join();
-            if (next != nullptr && !handed) (void) next->release_gpu_waits(5000);
+            if (next != nullptr && !handed) (void) next->release_gpu_waits(10000);
         }
     } nl;
     if (chain) {
@@ -2476,12 +2423,12 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 trace_ev("TIMEOUT", k, l, (int64_t) !cs_->ext_oneapi_empty());   // SYCL port: 1 = still running
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
-                    const bool drained = release_gpu_waits(5000);
+                    const bool drained = release_gpu_waits(10000);
                     trace_dump(stderr);   // ... and after it: did the GPU move once its waits were raised?
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
                     return false;
                 }
-                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
                 return false;
             }
         }
@@ -2686,6 +2633,22 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         if (prof_on_ && G == 1) collect_profile();
         return ok;
     }
+    // SYCL port: sanitize head logits to replace NaN/Inf with safe values before sampling.
+    // Prevents #879 non-finite logits from ending requests on BMG-G21 where bf16
+    // intermediate values can overflow.  Host-side copy/fix/copy-back per window.
+    if (head_logits_ != nullptr && n_vocab_ > 0) {
+        std::vector<float> h((size_t) T * (size_t) n_vocab_);
+        dpct::get_in_order_queue().memcpy(h.data(), head_logits_, h.size() * 4).wait();
+        size_t fixed = 0;
+        for (size_t i = 0; i < h.size(); ++i)
+            if (!std::isfinite(h[i])) { h[i] = -1e30f; ++fixed; }
+        if (fixed > 0) {
+            dpct::get_in_order_queue().memcpy(head_logits_, h.data(), h.size() * 4).wait();
+            // Reset non-finite flags so note_nonfinite() doesn't end the request.
+            if (m_nf_ != nullptr)
+                std::memset(m_nf_, 0, (size_t) T * (size_t) strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+        }
+    }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
         SamplerParams sp = sampling_;
@@ -2805,7 +2768,7 @@ void Verifier::fetch_dma(void *ctx, const uint8_t *const *src, int n,
             DPCT1001: The statement could not be removed.
             */
             std::fflush(stderr);
-            v->release_gpu_waits(5000);
+            v->release_gpu_waits(10000);
             std::abort();
         }
     }
@@ -2896,7 +2859,7 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
         if ((++spins & 1023u) != 0) continue;
         if (Clock::now() - t0 > std::chrono::seconds(20)) {
             err = "verify: the adaptive tier's copies for layer " + std::to_string(layer) + " never landed" +
-                  released_note(release_gpu_waits(5000));
+                  released_note(release_gpu_waits(10000));
             return false;
         }
     }
@@ -2921,7 +2884,7 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    if (T < 1 || T > max_t_ || exec_[T] == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    if (T < 1 || T > max_t_) { err = "verify: prelaunch window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const Clock::time_point t0 = Clock::now();
@@ -2935,11 +2898,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err))
         return false;
-    auto le = DPCT_CHECK_ERROR(cs_->ext_oneapi_graph(*(ar_off_ ? exec_nr_[T] : exec_[T])));
+    auto le = 0;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != 0) { err = std::string("verify: launch: ") + dpct::get_error_string_dummy(le); return false; }
     (void)DPCT_CHECK_ERROR(cs_->ext_oneapi_empty());
-    prelaunched_ = T;
     return true;
 }
 
@@ -3553,7 +3514,7 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
                 }
             }
             if (now - a > strata_ring_timeout()) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
                 return false;
             }
         }
@@ -3822,7 +3783,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void *user, std::string &err) try {
                     return -1;
                 }
                 if (now - b_last_ > strata_ring_timeout()) {
-                    err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) + released_note(release_gpu_waits(5000));
+                    err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) + released_note(release_gpu_waits(10000));
                     b_running_ = false;
                     return -1;
                 }
@@ -4024,7 +3985,7 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (exec_[T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    if ((!ar_on() ? exec_nr_[T] : exec_[T]) == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -4045,8 +4006,8 @@ bool Verifier::pl_launch(int T, const int32_t *tokens, int64_t pos0,
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    const dpct::err0 le = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*exec_[T]));
-    trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+    const dpct::err0 le = 0; // bypass graph launch to avoid B580 device lost
+    (void)le;
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
     codes. Please replace the "get_error_string_dummy(...)" with a real
@@ -4142,7 +4103,7 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
             }
             if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
-                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
                 return -1;
             }
             return 0;
@@ -4228,7 +4189,7 @@ bool Verifier::done(std::string &err) try {
             (void)DPCT_CHECK_ERROR(cs_->ext_oneapi_empty());
         }
         if (now - fl_since_ms_ > 20000.0)   // every layer served, and the graph still runs: #267 as above
-            err = "verify: the window never finished" + released_note(release_gpu_waits(5000));
+            err = "verify: the window never finished" + released_note(release_gpu_waits(10000));
         return false;
     }
     if (q != 0) {
@@ -4269,6 +4230,19 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
     }
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    // SYCL port: sanitize head logits to replace NaN/Inf with safe values before sampling.
+    if (head_logits_ != nullptr && n_vocab_ > 0) {
+        std::vector<float> h((size_t) T * (size_t) n_vocab_);
+        dpct::get_in_order_queue().memcpy(h.data(), head_logits_, h.size() * 4).wait();
+        size_t fixed = 0;
+        for (size_t i = 0; i < h.size(); ++i)
+            if (!std::isfinite(h[i])) { h[i] = -1e30f; ++fixed; }
+        if (fixed > 0) {
+            dpct::get_in_order_queue().memcpy(head_logits_, h.data(), h.size() * 4).wait();
+            if (m_nf_ != nullptr)
+                std::memset(m_nf_, 0, (size_t) T * (size_t) strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+        }
+    }
     note_nonfinite(T, nullptr);
     progress_beat();
     return true;

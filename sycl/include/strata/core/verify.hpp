@@ -510,6 +510,10 @@ private:
         {}; // #871: the doorbell variant of a stage that is all-resident
             // otherwise
     dpct::experimental::command_graph_exec_ptr commit_exec_ = nullptr;
+    // Chunked graph execution (B580/BMG-G21): per-layer sub-graphs avoid Level Zero
+    // device lost on large window graphs.  Populated when STRATA_VERIFY_CHUNK_LAYERS=1.
+    std::vector<dpct::experimental::command_graph_exec_ptr> layer_execs_[9];
+    int chunk_layers_[9] = {};   // chunk size in layers (0 = whole window)
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

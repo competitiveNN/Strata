@@ -554,11 +554,11 @@ void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
-            const bool done = v->release_gpu_waits(5000);
+            const bool done = v->release_gpu_waits(10000);
             if (f != nullptr)
                 std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n",
                              done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
-                                  : "did not finish within 5 s");
+                                  : "did not finish within " + std::to_string(10) + " s");
         }
     if (f != nullptr) std::fflush(f);
 }
@@ -578,7 +578,7 @@ int64_t trace_now_ns() {
 }
 std::string released_note(bool drained) {
     return drained ? "; its GPU waits were released and the GPU finished (#267)"
-                   : "; its GPU waits were released but the GPU did not finish within 5 s (#267)";
+                   : "; its GPU waits were released but the GPU did not finish within " + std::to_string(10) + " s (#267)";
 }
 // #267 test hook: STRATA_TEST_VERIFY_STALL=N withholds the last layer's flag in the N-th window (1-based), so the
 // GPU spins on a flag nobody raises - the bounded window wait and the release are then what ends it.  Unset: never.
@@ -3164,7 +3164,7 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
                          (long long) ms_since(t0), (int) layer, (int) reach, (int) land, (int) hl);
             if (g_trace) trace_dump(stderr);
             err = "verify: the adaptive tier's copies for layer " + std::to_string(layer) + " never landed" +
-                  released_note(release_gpu_waits(5000)) +
+                  released_note(release_gpu_waits(10000)) +
                   " (the copy stream itself is not drained: reached " + std::to_string(reach) + " of " +
                   std::to_string(layer) + ", STRATA_VERIFY_TRACE=1 prints where the stream stopped)";
             std::fflush(stderr);
@@ -3355,7 +3355,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             });
         }
         launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
+                         [this] { (void) release_gpu_waits(10000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
@@ -3395,7 +3395,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         ~NextLaunch() {
             if (th.joinable()) th.join();
-            if (next != nullptr && !handed) (void) next->release_gpu_waits(5000);
+            if (next != nullptr && !handed) (void) next->release_gpu_waits(10000);
         }
     } nl;
     if (chain) {
@@ -3457,12 +3457,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
-                    const bool drained = release_gpu_waits(5000);
+                    const bool drained = release_gpu_waits(10000);
                     trace_dump(stderr);   // ... and after it: did the GPU move once its waits were raised?
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
                     return false;
                 }
-                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
                 return false;
             }
         }
@@ -3760,7 +3760,7 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         if (copied != cudaSuccess) {
             std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
             std::fflush(stderr);
-            v->release_gpu_waits(5000);
+            v->release_gpu_waits(10000);
             std::abort();
         }
     }
@@ -4736,7 +4736,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                 }
             }
             if (now - a > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
                 return false;
             }
         }
@@ -5009,7 +5009,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
-                      released_note(release_gpu_waits(5000));
+                      released_note(release_gpu_waits(10000));
                 b_running_ = false;
                 return -1;
             }
@@ -5032,7 +5032,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
-                      released_note(release_gpu_waits(5000));
+                      released_note(release_gpu_waits(10000));
                 b_running_ = false;
                 return -1;
             }
@@ -5302,7 +5302,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
-                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
                 return -1;
             }
             return 0;
@@ -5349,7 +5349,7 @@ bool Verifier::done(std::string& err) {
         const double now = now_ms();
         if (now - fl_flush_ms_ > 2.0) { fl_flush_ms_ = now; (void) cudaStreamQuery(cs_); }
         if (now - fl_since_ms_ > 20000.0) {   // every layer served, and the graph still runs: #267 as above
-            err = "verify: the window never finished" + released_note(release_gpu_waits(5000));
+            err = "verify: the window never finished" + released_note(release_gpu_waits(10000));
         }
         return false;
     }
