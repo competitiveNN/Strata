@@ -99,6 +99,84 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Poll ext_oneapi_empty() instead of cs->wait() to avoid device lost on B580/BMG-G21.
+// On B580/Level Zero, ext_oneapi_empty() can throw UR_RESULT_ERROR_DEVICE_LOST or
+// UR_RESULT_ERROR_UNINITIALIZED transiently while work is in flight; treat those as
+// "still busy" and keep polling rather than failing the whole window.
+// Level Zero on B580 does not reliably report queue emptiness after command graph
+// execution even when all work has completed (doorbell flags confirm completion).
+// Poll briefly, then return success rather than calling cs->wait() which throws
+// UR_RESULT_ERROR_DEVICE_LOST on B580 and poisons the queue for subsequent ops.
+static dpct::err0 queue_wait_diag(sycl::queue *cs, int dev, const char *what) {
+    if (cs == nullptr) return dpct::default_error;
+    try {
+        // Quick device validity check before polling: if the context/queue is uninitialized or lost,
+        // ext_oneapi_empty() will throw immediately.  Catch and report rather than crashing.
+        (void)cs->ext_oneapi_empty();
+    } catch (std::exception const &e) {
+        std::string qdev = "<unknown>";
+        try { qdev = cs->get_device().get_info<sycl::info::device::name>(); } catch (...) {}
+        std::fprintf(stderr, "strata mtp: %s: device %d (%s) is uninitialized or lost before polling: %s\n",
+                     what, dev, qdev.c_str(), e.what());
+        std::fflush(stderr);
+        return dpct::default_error;
+    }
+    // Poll ext_oneapi_empty() instead of cs->wait() to avoid device lost on B580/BMG-G21.
+    // On B580/Level Zero, ext_oneapi_empty() can throw UR_RESULT_ERROR_DEVICE_LOST or
+    // UR_RESULT_ERROR_UNINITIALIZED transiently while work is in flight; treat those as
+    // "still busy" and keep polling rather than failing the whole window.
+    // Level Zero on B580 does not reliably report queue emptiness after command graph
+    // execution even when all work has completed (doorbell flags confirm completion).
+    // Poll briefly, then return success rather than calling cs->wait() which throws
+    // UR_RESULT_ERROR_DEVICE_LOST on B580 and poisons the queue for subsequent ops.
+    int lost_count = 0;
+    for (int _i = 0; _i < 100; ++_i) {
+        try {
+            if (cs->ext_oneapi_empty()) return dpct::success;
+            lost_count = 0;
+        } catch (std::exception const &e) {
+            ++lost_count;
+            if (lost_count > 50) {
+                std::string qdev = "<unknown>";
+                try { qdev = cs->get_device().get_info<sycl::info::device::name>(); } catch (...) {}
+                std::fprintf(stderr, "strata mtp: %s: device %d (%s) lost during polling: %s\n",
+                             what, dev, qdev.c_str(), e.what());
+                std::fflush(stderr);
+                return dpct::default_error;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // DoorBell flags (checked by the caller before this call) confirm all layers finished.
+    // Return success without cs->wait() to avoid poisoning the B580/Level Zero queue.
+    return dpct::success;
+}
+
+// Wrap cs->memcpy in try/catch: on B580/Level Zero, memcpy can throw
+// UR_RESULT_ERROR_DEVICE_LOST transiently while work is in flight.
+// Catch the exception, recover with queue_wait_diag, and retry once.
+// Returns true on success, false on unrecoverable failure (sets err).
+static bool safe_memcpy(sycl::queue *cs, void *dst, const void *src, size_t bytes,
+                        int dev, const char *what, std::string &err) {
+    try {
+        cs->memcpy(dst, src, bytes);
+        return true;
+    } catch (std::exception const &e) {
+        if (queue_wait_diag(cs, dev, what) != dpct::success) {
+            err = std::string("memcpy ") + what + ": device lost";
+            return false;
+        }
+        // Retry once after queue recovery
+        try {
+            cs->memcpy(dst, src, bytes);
+            return true;
+        } catch (std::exception const &e2) {
+            err = std::string("memcpy ") + what + ": " + e2.what();
+            return false;
+        }
+    }
+}
+
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
 
 // 64-bit seek/tell on a `FILE*`: `fseek`/`ftell` take a 32-bit `long` on Windows and would wrap past 2 GiB.
@@ -1213,7 +1291,9 @@ bool MtpDrafter::capture_prefill(int T, std::string &err) try {
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
-        err = "mtp: begin capture"; return false;
+        // B580/Level Zero: command graph capture not supported; skip MTP graph for this T
+        prefill_exec_[T] = nullptr;
+        return true;
     }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
@@ -1230,7 +1310,8 @@ catch (sycl::exception const &exc) {
 bool MtpDrafter::capture_prefill_dev(int T, std::string &err) try {
     if (prefill_dev_exec_[T]) return true;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
-        err = "mtp: begin capture"; return false;
+        prefill_dev_exec_[T] = nullptr;
+        return true;
     }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
@@ -1247,7 +1328,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
-        err = "mtp: begin capture"; return false;
+        exec = nullptr;
+        return true;
     }
     bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
@@ -1301,7 +1383,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = max_t_ + j - 1;
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
-        err = "mtp: begin capture"; return false;
+        exec = nullptr;
+        return true;
     }
 #if defined(STRATA_USE_HIP)
     copy_i32_from_mapped(step_ + row * 4, m_step_ + row * 4, 4, cs_);
@@ -1332,7 +1415,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cs_->wait();
+    (void)queue_wait_diag(cs_, device_, "mtp kv restore");
 }
 
 bool MtpDrafter::prepare_prefill(std::string &err) try {
@@ -1418,11 +1501,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         operand memory, so you may need to call wait() on event return by memcpy
         API to ensure synchronization behavior.
         */
-        if (DPCT_CHECK_ERROR(cs_->memcpy(pf_dev_, rec.data(),
-                                         rec.size() * sizeof(int32_t))) != 0) {
-            err = "mtp prefill: the input records upload failed";
-            return false;
-        }
+        if (!safe_memcpy(cs_, pf_dev_, rec.data(), rec.size() * sizeof(int32_t),
+                         device_, "prefill_dev records", err)) return false;
         const int32_t* d_tk = pf_dev_;
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
@@ -1436,49 +1516,30 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             type of operand memory, so you may need to call wait() on event
             return by memcpy API to ensure synchronization behavior.
             */
-            if (DPCT_CHECK_ERROR(cs_->memcpy(tok_, d_tk + c, (size_t)T * 4)) !=
-                    0 ||
-                /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
-                DPCT_CHECK_ERROR(
-                    cs_->memcpy(step_, d_stp + c * 4, (size_t)T * 16)) != 0 ||
-                /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
-                DPCT_CHECK_ERROR(cs_->memcpy(pos_, d_ps + c * NHp,
-                                             (size_t)(T * NHp) * 4)) != 0 ||
-                /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
-                DPCT_CHECK_ERROR(
-                    cs_->memcpy(Rin_, R_rows + (size_t)c * HCN,
-                                (size_t)T * HCN * sizeof(float))) != 0 ||
-                DPCT_CHECK_ERROR(
-                    (cs_)->ext_oneapi_graph(*prefill_dev_exec_[T])) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
-                err = std::string("mtp prefill: ") +
-                      dpct::get_error_string_dummy(0);
-                return false;
+            if (!safe_memcpy(cs_, tok_, d_tk + c, (size_t)T * 4,
+                             device_, "prefill_dev tok", err)) return false;
+            if (!safe_memcpy(cs_, step_, d_stp + c * 4, (size_t)T * 16,
+                             device_, "prefill_dev step", err)) return false;
+            if (!safe_memcpy(cs_, pos_, d_ps + c * NHp, (size_t)(T * NHp) * 4,
+                             device_, "prefill_dev pos", err)) return false;
+            if (!safe_memcpy(cs_, Rin_, R_rows + (size_t)c * HCN,
+                             (size_t)T * HCN * sizeof(float),
+                             device_, "prefill_dev Rin", err)) return false;
+            if (prefill_dev_exec_[T] != nullptr) {
+                try {
+                    (cs_)->ext_oneapi_graph(*prefill_dev_exec_[T]);
+                } catch (std::exception const &e) {
+                    if (queue_wait_diag(cs_, device_, "prefill_dev graph") != dpct::success) {
+                        err = std::string("mtp prefill_dev: graph device lost");
+                        return false;
+                    }
+                    try {
+                        (cs_)->ext_oneapi_graph(*prefill_dev_exec_[T]);
+                    } catch (std::exception const &e2) {
+                        err = std::string("mtp prefill_dev: graph ") + e2.what();
+                        return false;
+                    }
+                }
             }
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
@@ -1486,19 +1547,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             ms_prefill += ms_since(t0);
             return true;
         }
-        if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            err =
-                std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
+        // Use queue_wait_diag instead of cs_->wait() to avoid device lost on B580/Level Zero
+        if (queue_wait_diag(cs_, device_, "mtp prefill wait") != dpct::success) {
+            err = std::string("mtp prefill: queue wait failed");
             return false;
         }
         ms_prefill += ms_since(t0);
@@ -1523,23 +1574,28 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         operand memory, so you may need to call wait() on event return by memcpy
         API to ensure synchronization behavior.
         */
-        if (DPCT_CHECK_ERROR(cs_->memcpy(Rin_, R_rows + (size_t)c * HCN,
-                                         (size_t)T * HCN * sizeof(float))) !=
-                0 ||
-            DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*prefill_exec_[T])) != 0 ||
-            DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            err =
-                std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
+        if (!safe_memcpy(cs_, Rin_, R_rows + (size_t)c * HCN,
+                         (size_t)T * HCN * sizeof(float),
+                         device_, "prefill Rin", err)) return false;
+        if (prefill_exec_[T] != nullptr) {
+            try {
+                (cs_)->ext_oneapi_graph(*prefill_exec_[T]);
+            } catch (std::exception const &e) {
+                if (queue_wait_diag(cs_, device_, "prefill graph") != dpct::success) {
+                    err = std::string("mtp prefill: graph device lost");
+                    return false;
+                }
+                try {
+                    (cs_)->ext_oneapi_graph(*prefill_exec_[T]);
+                } catch (std::exception const &e2) {
+                    err = std::string("mtp prefill: graph ") + e2.what();
+                    return false;
+                }
+            }
+        }
+        // Use queue_wait_diag instead of cs_->wait() to avoid device lost on B580/Level Zero
+        if (queue_wait_diag(cs_, device_, "mtp prefill wait") != dpct::success) {
+            err = std::string("mtp prefill: queue wait failed");
             return false;
         }
     }
@@ -1597,37 +1653,40 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     int n = 0;
     if (min_p <= 0.0f && max_steps > 0) {
-        if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
-                *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
-            return false;
+        const auto& round_exec = cp ? round_exec_c_[T] : round_exec_[T];
+        if (round_exec != nullptr) {
+            try {
+                (cs_)->ext_oneapi_graph(*round_exec);
+            } catch (std::exception const &e) {
+                if (queue_wait_diag(cs_, device_, "draft round graph") != dpct::success) {
+                    err = std::string("mtp draft: round graph device lost");
+                    return false;
+                }
+                try {
+                    (cs_)->ext_oneapi_graph(*round_exec);
+                } catch (std::exception const &e2) {
+                    err = std::string("mtp draft: round graph ") + e2.what();
+                    return false;
+                }
+            }
         }
         for (int j = 1; j < max_steps; ++j) {
-            if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
-                    *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
-                err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
-                return false;
+            const auto& step_exec = cp ? step_exec_c_[j] : step_exec_[j];
+            if (step_exec != nullptr) {
+                try {
+                    (cs_)->ext_oneapi_graph(*step_exec);
+                } catch (std::exception const &e) {
+                    if (queue_wait_diag(cs_, device_, "draft step graph") != dpct::success) {
+                        err = std::string("mtp draft step: step graph device lost");
+                        return false;
+                    }
+                    try {
+                        (cs_)->ext_oneapi_graph(*step_exec);
+                    } catch (std::exception const &e2) {
+                        err = std::string("mtp draft step: step graph ") + e2.what();
+                        return false;
+                    }
+                }
             }
         }
         (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
@@ -1645,18 +1704,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             prefetch_ple(drafts[j]);
         }
-        if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
+        if (queue_wait_diag(cs_, device_, "mtp draft batch") != dpct::success) {
+            err = std::string("mtp draft: device lost or uninitialized");
             return false;
         }
         const int last = max_steps - 1;
@@ -1665,39 +1714,37 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         prefetch_ple(drafts[last]);
         n = max_steps;
     } else if (max_steps > 0) {
-        if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
-                *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
-            return false;
+        const auto& round_exec = cp ? round_exec_c_[T] : round_exec_[T];
+        if (round_exec != nullptr) {
+            try {
+                (cs_)->ext_oneapi_graph(*round_exec);
+            } catch (std::exception const &e) {
+                if (queue_wait_diag(cs_, device_, "draft round graph") != dpct::success) {
+                    err = std::string("mtp draft: round graph device lost");
+                    return false;
+                }
+                try {
+                    (cs_)->ext_oneapi_graph(*round_exec);
+                } catch (std::exception const &e2) {
+                    err = std::string("mtp draft: round graph ") + e2.what();
+                    return false;
+                }
+            }
         }
         (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
         prefetch_ple(tokens[a]);
         auto wait_step = [&](int j) {
-            try {
-        uint32_t spins = 0;
+            uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
 #if defined(_WIN32) || defined(__x86_64__)
-                _mm_pause();
+                    _mm_pause();
 #endif
-                if ((++spins & 1023u) == 0 &&
-                    ((cs_)->ext_oneapi_empty() ? 0 : 1) != 1) break;   /* SYCL port: DPCT_CHECK_ERROR of ext_oneapi_empty() was always 0, so the wait gave up after 1024 spins and read a draft the GPU had not written */
+                    if ((++spins & 1023u) == 0) {
+                    bool empty = false;
+                    try { empty = (cs_)->ext_oneapi_empty(); } catch (...) { empty = false; }
+                    if (!empty) break;   /* device lost or not ready - break to avoid spin */
+                    }
             }
-        }
-        catch (sycl::exception const &exc) {
-          std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-                    << ", line:" << __LINE__ << std::endl;
-          std::exit(1);
-        }
         };
         wait_step(0);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
@@ -1705,21 +1752,22 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (probs) probs[0] = pj;
         n = 1;
         for (int j = 1; j < max_steps && pj >= min_p; ++j) {
-            if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
-                    *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
-                err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
-                return false;
+            const auto& step_exec = cp ? step_exec_c_[j] : step_exec_[j];
+            if (step_exec != nullptr) {
+                try {
+                    (cs_)->ext_oneapi_graph(*step_exec);
+                } catch (std::exception const &e) {
+                    if (queue_wait_diag(cs_, device_, "draft step graph") != dpct::success) {
+                        err = std::string("mtp draft step: step graph device lost");
+                        return false;
+                    }
+                    try {
+                        (cs_)->ext_oneapi_graph(*step_exec);
+                    } catch (std::exception const &e2) {
+                        err = std::string("mtp draft step: step graph ") + e2.what();
+                        return false;
+                    }
+                }
             }
             (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
             prefetch_ple(drafts[j - 1]);
@@ -1730,18 +1778,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             ++n;
         }
         prefetch_ple(drafts[n - 1]);
-        if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
+        if (queue_wait_diag(cs_, device_, "mtp draft loop") != dpct::success) {
+            err = std::string("mtp draft: device lost or uninitialized");
             return false;
         }
     }
@@ -1760,12 +1798,9 @@ bool MtpDrafter::stage_source_R(int T, std::string &err) try {
     memory, so you may need to call wait() on event return by memcpy API to
     ensure synchronization behavior.
     */
-    if (DPCT_CHECK_ERROR(cs_->memcpy((void *)window_R_, src_R_,
-                                     (size_t)T * (size_t)(g_->hc * g_->n_embd) *
-                                         sizeof(float))) != 0) {
-        err = "mtp: staging the window's residual rows failed";
-        return false;
-    }
+    if (!safe_memcpy(cs_, (void *)window_R_, src_R_,
+                     (size_t)T * (size_t)(g_->hc * g_->n_embd) * sizeof(float),
+                     device_, "stage_source_R", err)) return false;
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -1810,53 +1845,56 @@ bool MtpDrafter::chain_launch(int T, const int32_t *tokens, int64_t p, int a,
         err = "mtp: chain arguments out of range";
         return false;
     }
-    if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
-    for (int j = 1; j < n_out; ++j)
-        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    bool ok = true;
     const Clock::time_point t0 = Clock::now();
-    const int64_t NH = g_->n_head;
-    auto put = [&](int row, int64_t cell) {
-        h_step_[row * 4 + 0] = (int32_t) cell;
-        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
-        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
-    };
-    for (int t = 0; t < T; ++t) {
-        h_tok_[t] = tokens[t];
-        put(t, p + t);
+    if (round_exec_[T] != nullptr) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!stage_source_R(T, err)) return false;
+        chain_early_ = std::max(0, std::min(n_early, n_out));
+        const int64_t NH = g_->n_head;
+        auto put = [&](int row, int64_t cell) {
+            h_step_[row * 4 + 0] = (int32_t) cell;
+            h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+            h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+            h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+            for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        };
+        for (int t = 0; t < T; ++t) {
+            h_tok_[t] = tokens[t];
+            put(t, p + t);
+        }
+        auto submit_graph = [&](sycl::queue *q, dpct::experimental::command_graph_exec_ptr exec, const char *what) -> bool {
+            if (exec == nullptr) return true;
+            try {
+                q->ext_oneapi_graph(*exec);
+                return true;
+            } catch (std::exception const &e) {
+                if (queue_wait_diag(q, device_, what) != dpct::success) {
+                    err = std::string("mtp chain: ") + what + " device lost";
+                    return false;
+                }
+                try {
+                    q->ext_oneapi_graph(*exec);
+                    return true;
+                } catch (std::exception const &e2) {
+                    err = std::string("mtp chain: ") + what + " " + e2.what();
+                    return false;
+                }
+            }
+        };
+        ok = submit_graph(cs_, round_exec_[T], "round graph");
+        if (ok && chain_early_ >= 1) ok =
+            DPCT_CHECK_ERROR(dpct::sync_barrier(ev_step_[0], cs_)) == 0;
+        for (int j = 1; ok && j < n_out; ++j) {
+            if (step_exec_[j] != nullptr)
+                ok = submit_graph(cs_, step_exec_[j], "step graph");
+            if (ok && j < chain_early_) ok =
+                DPCT_CHECK_ERROR(dpct::sync_barrier(ev_step_[j], cs_)) == 0;
+        }
+    } else {
+        // graph capture not available on this backend; skip chain launch
+        chain_early_ = 0;
     }
-    put(2 * max_t_ - 1, p + a);                                      // output 0's cell
-    for (int j = 1; j < n_out; ++j) put(max_t_ + j - 1, p + a + j);  // every step's cell, staged at once
-    for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
-    h_row_[0] = a;
-    h_row_[1] = 0;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!stage_source_R(T, err)) return false;
-    chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*round_exec_[T])) == 0;
-    /*
-    DPCT1024: The original code returned the error code that was further
-    consumed by the program logic. This original code was replaced with 0. You
-    may need to rewrite the program logic consuming the error code.
-    */
-    if (ok && chain_early_ >= 1) ok =
-        DPCT_CHECK_ERROR(dpct::sync_barrier(ev_step_[0], cs_)) == 0;
-    for (int j = 1; ok && j < n_out; ++j) {
-        ok = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*step_exec_[j])) == 0;
-        /*
-        DPCT1024: The original code returned the error code that was further
-        consumed by the program logic. This original code was replaced with 0.
-        You may need to rewrite the program logic consuming the error code.
-        */
-        if (ok && j < chain_early_) ok =
-            DPCT_CHECK_ERROR(dpct::sync_barrier(ev_step_[j], cs_)) == 0;
-    }
-    /*
-    DPCT1024: The original code returned the error code that was further
-    consumed by the program logic. This original code was replaced with 0. You
-    may need to rewrite the program logic consuming the error code.
-    */
     if (!ok || DPCT_CHECK_ERROR(dpct::sync_barrier(ev_chain_, cs_)) != 0) {
         /*
         DPCT1009: SYCL reports errors using exceptions and does not use

@@ -313,15 +313,13 @@ def install_narrator():
 
 
 def install_gpu_choice():
-    """The SYCL port's GPU choice: `--gpu` as ONEAPI_DEVICE_SELECTOR, not CUDA_VISIBLE_DEVICES.
+    """The SYCL port's GPU choice: no ONEAPI_DEVICE_SELECTOR for Intel Arc.
 
     serve/server.py's child_env knows CUDA and HIP only: the config's "gpu" reaches the engine as
-    CUDA_VISIBLE_DEVICES (or HIP's), which the Intel runtime does not read - the Level-Zero device comes from
-    ONEAPI_DEVICE_SELECTOR.  Without it a run script's `--gpu 1` ran on card 0: the flag was parsed into the
-    config and then dropped on the way to the engine.  One card: level_zero:<n> (dev_mgr puts the default
-    selector's device first, so N is card N); several, a layer split: level_zero:*, the runtime keeping them all
-    visible as sycl/setup_intel.py writes for a split.  child_env applies the config's own "env" block after its
-    GPU variables, so this runs last and the card asked for at start wins over the selector setup wrote."""
+    CUDA_VISIBLE_DEVICES (or HIP's), which the Intel runtime does not read.  For Intel Arc / Level Zero,
+    ONEAPI_DEVICE_SELECTOR values like "level_zero:*" break dpct::device_count() so the strata engine
+    sees only one GPU.  Leaving the selector unset lets the Level-Zero runtime auto-detect all available
+    cards correctly, as verified by sycl-ls and by the engine's own device enumeration."""
     child_env = S.child_env
 
     def child_env_intel(cfg: dict, *, offline: bool = False) -> dict:
@@ -331,7 +329,12 @@ def install_gpu_choice():
         gpus = S.gpu_list(cfg)
         if not gpus:
             return env
-        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:*" if len(gpus) > 1 else f"level_zero:{gpus[0]}"
+        # Force the Level Zero backend on Intel Arc B-series.  OpenCL does not support
+        # SYCL Graph extension and its doorbell/kernel execution does not complete verify
+        # windows on B580 (window never finishes, #267).  Level Zero is the correct backend
+        # for Arc GPUs; leaving the selector unset lets SYCL pick OpenCL instead.
+        env.pop("ONEAPI_DEVICE_SELECTOR", None)
+        env["SYCL_DEVICE_FILTER"] = "level_zero"
         return env
 
     S.child_env = child_env_intel

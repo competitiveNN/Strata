@@ -12,6 +12,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <filesystem>
+#include <set>
+#include <system_error>
 
 namespace strata::core {
 namespace {
@@ -208,6 +212,39 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                    free_bytes, total_bytes)),
                "free memory", err, device)) {
         close(); return false;
+    }
+    // B580/xe without ext_intel_free_memory: driver reports 0 free but memory exists.
+    if (free_bytes == 0 && total_bytes > 0) {
+#if defined(__linux__)
+        // Try DRM fdinfo (same source as device_free_bytes() in expert_cache.cpp) to get actual free memory.
+        std::error_code ec;
+        unsigned long long own = 0;
+        std::set<unsigned long long> seen;
+        for (const auto& e : std::filesystem::directory_iterator("/proc/self/fdinfo", ec)) {
+            std::FILE* f = std::fopen(e.path().string().c_str(), "r");
+            if (f == nullptr) continue;
+            char line[256];
+            bool drm = false;
+            unsigned long long client = 0, bytes = 0;
+            while (std::fgets(line, sizeof line, f)) {
+                unsigned long long v = 0;
+                char unit[8] = {0};
+                if (std::strncmp(line, "drm-driver:", 11) == 0) drm = true;
+                else if (std::sscanf(line, "drm-client-id: %llu", &client) == 1) {}
+                else if ((std::sscanf(line, "drm-total-local0: %llu %7s", &v, unit) >= 1 ||
+                          std::sscanf(line, "drm-total-vram0: %llu %7s", &v, unit) >= 1) && v > 0) {
+                    const unsigned long long mul = unit[0] == 'K' ? 1024ull : unit[0] == 'M' ? 1048576ull
+                                                                              : unit[0] == 'G' ? 1073741824ull : 1ull;
+                    bytes += v * mul;
+                }
+            }
+            std::fclose(f);
+            if (drm && bytes > 0 && seen.insert(client).second) own += bytes;
+        }
+        if (own < total_bytes) free_bytes = (size_t)(total_bytes - own);
+#endif
+        // Optimistically use total_bytes as free; cache sizing code reduces slots if allocations fail rather than segfaulting.
+        if (free_bytes == 0 && total_bytes > 0) free_bytes = total_bytes;
     }
     uint64_t needed = 0;
     for (const auto& pair : selected)

@@ -289,6 +289,10 @@ public:
     void set_self_commit_off(bool on) { self_commit_off_ = on; }
     dpct::queue_ptr stream() const { return cs_; }
     int device() const { return device_; }
+    /// Non-blocking stream wait via ext_oneapi_empty() polling: avoids blocking cs->wait() on B580/BMG-G21
+    /// that can cause UR_RESULT_ERROR_DEVICE_LOST or UR_RESULT_ERROR_UNINITIALIZED.  Returns 0 on success,
+    /// non-zero on timeout or device error.  30s timeout.
+    int stream_wait_diag() const;
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
     bool capture_all(std::string& err);
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);

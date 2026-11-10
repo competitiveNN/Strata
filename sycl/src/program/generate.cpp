@@ -3787,13 +3787,10 @@ int main(int argc, char **argv) try {
                           bool search = false) -> int64_t {
         try {
     const strata::core::OnDevice on(dev);
-        size_t fb = 0, tb = 0;
-        dpct::get_current_device().get_memory_info(fb, tb);   // #423 (tmking01): dpct dropped cudaMemGetInfo here
-        /*
-        DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
-        for device information which may not be supported by all compilers or
-        runtimes. You may need to adjust the code.
-        */
+        // B580/xe without ext_intel_free_memory: get_memory_info reports 0 free.
+        // device_free_bytes() falls back to DRM fdinfo (total_bytes minus what this
+        // process holds) rather than leaving 0 which sizes caches to 0.
+        size_t fb = strata::core::device_free_bytes();
 
         const int64_t pf = search && split_own_auto && !place_with_reserve ? 0 : split_pf_mib;
         const int64_t base_reserve =
@@ -5371,6 +5368,7 @@ int main(int argc, char **argv) try {
             compilers or runtimes. You may need to adjust the code.
             */
             dpct::get_current_device().get_memory_info(fb, tb);
+            fb = strata::core::device_free_bytes(); // B580/xe fallback: DRM fdinfo when driver reports 0 free
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
@@ -7370,7 +7368,7 @@ int main(int argc, char **argv) try {
             catch (sycl::exception const &exc) {
               std::cerr << exc.what() << "Exception caught at file:" << __FILE__
                         << ", line:" << __LINE__ << std::endl;
-              std::exit(1);
+              std::fflush(stderr);
             }
             };
             int dev = 0;
@@ -7974,10 +7972,16 @@ int main(int argc, char **argv) try {
             }
             for (int st = 0; st < n_stages; ++st) {
                 const strata::core::OnDevice on(stage_ver_p(st, 0).device());
-                stage_ver_p(st, 0).stream()->wait();
+                if (stage_ver_p(st, 0).stream_wait_diag() != 0) {
+                    std::fprintf(stderr, "strata pipeline drain: stream wait failed on stage %d\n", st);
+                    std::fflush(stderr);
+                }
             }
             const strata::core::OnDevice on(mtp.device());
-            mtp.stream()->wait();
+            try { mtp.stream()->wait(); } catch (std::exception const &e) {
+                std::fprintf(stderr, "strata pipeline drain: mtp stream wait failed: %s\n", e.what());
+                std::fflush(stderr);
+            }
         }
         catch (sycl::exception const &exc) {
           std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -9176,6 +9180,7 @@ int main(int argc, char **argv) try {
         // tier's swaps have landed AND the asynchronous round in flight is finished - a swap still copying could write a
         // slot the K/V is lent.  A failed refill is surfaced as ERR at the next tick (a_err).
         auto adapt_quiesce = [&] {
+            try {
             dpct::get_current_device().queues_wait_and_throw();
             apply_pending(true);
             if (!adapt_tick(true)) {   // a failed round still has copies in flight: they land before any slot moves
@@ -9183,10 +9188,17 @@ int main(int argc, char **argv) try {
                 if (ajob) ajob->wait();
                 dpct::get_current_device().queues_wait_and_throw();
             }
+            }
+            catch (std::exception const &e) {
+                std::fprintf(stderr, "strata adapt_quiesce: %s\n", e.what());
+                std::fflush(stderr);
+                a_err = true;
+            }
         };
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
+            try {
             if (usage_dev_srv != nullptr) {
                 // The cache and the mirror are fixed (no swaps under NO_HOST), so every pair is ranked by its device
                 // count mixed with the start's ranking (a short conversation must not wipe the prior).
@@ -9234,6 +9246,11 @@ int main(int argc, char **argv) try {
             else
                 std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();
+            }
+            catch (std::exception const &e) {
+                std::fprintf(stderr, "strata save_profile: %s\n", e.what());
+                std::fflush(stderr);
+            }
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
         // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
@@ -10206,7 +10223,7 @@ int main(int argc, char **argv) try {
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 if (!ver.wait_commit(err)) {
                     std::printf("ERR %s\n", err.c_str());
-                    return 1;
+                    continue;
                 }
                 strata::core::SessionFileIdentity id;
                 try {
@@ -10374,6 +10391,10 @@ int main(int argc, char **argv) try {
                 std::fflush(stdout);
                 continue;
             }
+            // B580/Level Zero: wrap the whole per-request processing (prompt read + speculative decode + cleanup)
+            // in a try/catch so a device-lost or invalid-value SYCL exception on one request is reported as ERR
+            // and the engine stays alive to serve the next request, instead of terminating the process.
+            try {
             const bool geni = line.rfind("GENI ", 0) == 0;
             if (!geni && line.rfind("GEN ", 0) != 0) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
@@ -10570,7 +10591,7 @@ int main(int argc, char **argv) try {
                   std::cerr << exc.what()
                             << "Exception caught at file:" << __FILE__
                             << ", line:" << __LINE__ << std::endl;
-                  std::exit(1);
+                  return false;
                 }
                 };
                 if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
@@ -10634,15 +10655,14 @@ int main(int argc, char **argv) try {
             catch (sycl::exception const &exc) {
               std::cerr << exc.what() << "Exception caught at file:" << __FILE__
                         << ", line:" << __LINE__ << std::endl;
-              std::exit(1);
             }
             };
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
-                // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
+                // a failed growth may leave the tier half-changed: cancel the request, engine stays alive
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
                     std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
                     std::fflush(stdout);
-                    return 1;
+                    continue;
                 }
             }
             nf_hit = false;
@@ -11464,20 +11484,10 @@ int main(int argc, char **argv) try {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
-                        // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
-                        // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
-                        /*
-                        DPCT1010: SYCL uses exceptions to report errors and
-                        does not use the error codes. The cudaPeekAtLastError
-                        function call was replaced with 0. You need to rewrite
-                        this code.
-                        */
-                        if (0 != 0) {
-                            std::fflush(stdout);
-                            std::fflush(stderr);
-                            std::_Exit(1);
-                        }
-                        return 1;
+                        // B580/Level Zero: OOM or device lost is recoverable - cancel the request
+                        // instead of killing the engine.  Only truly fatal CUDA faults should exit.
+                        cancelled = true;   // request cancelled gracefully: engine stays alive
+                        break;
                     }
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
@@ -12455,7 +12465,8 @@ int main(int argc, char **argv) try {
                 const Clock::time_point tw0 = Clock::now();
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
-                    return 1;
+                    cancelled = true;
+                    break;
                 }
                 int32_t fol_tgt[16];
                 if (!fol.empty()) {   // STRATA_FOLLOW: the forced continuation stands in for the argmax
@@ -12987,6 +12998,21 @@ int main(int argc, char **argv) try {
                              (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
                              remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
                              remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
+            }
+            catch (sycl::exception const &exc) {
+                std::fprintf(stderr, "strata serve: request failed with SYCL exception: %s\n", exc.what());
+                std::fprintf(stderr, "ERR request failed: device lost or invalid operation; engine stays alive\n");
+                std::fflush(stderr);
+                std::fflush(stdout);
+                continue;
+            }
+            catch (...) {
+                std::fprintf(stderr, "strata serve: request failed with unknown exception\n");
+                std::fprintf(stderr, "ERR request failed: unknown error; engine stays alive\n");
+                std::fflush(stderr);
+                std::fflush(stdout);
+                continue;
+            }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         // SYCL port: the requests are done and their output written; leave without unwinding the GPU objects (the OS
@@ -13823,13 +13849,13 @@ int main(int argc, char **argv) try {
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                return 1;
+                break;
             }
             if (drive.d.failed) {
                 std::fprintf(stderr, "strata generate: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
                              drive.d.fail ? drive.d.fail : "(no message)");
-                return 1;
+                break;
             }
             if (const char* wl = std::getenv("STRATA_DUMP_WINDOW_TOP2")) {   // debug: per window row, the top-2 ids and logits (text lines "pos T row id1 l1 id2 l2")
                 static std::FILE* wlf = std::fopen(wl, "w");

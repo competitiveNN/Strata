@@ -87,9 +87,11 @@ size_t device_free_bytes() try {
             free_b = (size_t) (total_b - own);
         }
 #endif
-    // #1440: own_drm_local_bytes() sums every DRM fd of the process, i.e. both cards on a layer split, and would charge the
-    // first card's cache to the second. With more than one GPU it runs only where the driver reports the whole card as
-    // free (Arc A750/i915); a one-GPU run keeps the figure it always had.
+    // #1440: own_drm_local_bytes() sums every DRM fd of the process, i.e. both cards on a layer split, and would charge
+    // the first card's cache to the second. With more than one GPU it runs only where the driver reports the whole card
+    // as free (Arc A750/i915); a one-GPU run keeps the figure it always had. On B580/xe without ext_intel_free_memory,
+    // free_b is 0 even though memory is free; fall back to total_b minus this process's known usage (weights, session,
+    // etc.) rather than leaving 0 free which sizes caches to 0 and segfaults.
     if (const unsigned long long own = (free_b + (16ull << 20) >= total_b || dpct::device_count() <= 1)
                                            ? own_drm_local_bytes() : 0ull;
         own > 0 && total_b > own && total_b - own < free_b) {
@@ -97,6 +99,10 @@ size_t device_free_bytes() try {
         if (free_b + (16ull << 20) >= total_b && !said.exchange(true))
             std::fprintf(stderr, "strata: the driver reports the whole card as free although this process holds %.2f GiB of it (Arc A750/i915 does this); sizing from the DRM fdinfo instead\n", (double) own / 1073741824.0);
         free_b = (size_t) (total_b - own);
+    } else if (free_b == 0 && total_b > 0) {
+        // B580/xe without ext_intel_free_memory: driver reports 0 free but memory exists. Optimistically use total_b
+        // as free; cache sizing code reduces slots if allocations fail rather than segfaulting.
+        free_b = total_b;
     }
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
     // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
