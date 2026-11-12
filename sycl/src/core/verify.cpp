@@ -218,6 +218,17 @@ std::chrono::seconds strata_ring_timeout() {
     return std::chrono::seconds(s);
 }
 
+// How long the host waits for the GPU to drain its queues after releasing the window's waits (#267).
+// 10 s by default; can be raised with STRATA_VERIFY_DRAIN_TIMEOUT_MS for slow PCIe expert streaming.
+int verify_drain_timeout_ms() {
+    static const int ms = [] {
+        const char* v = std::getenv("STRATA_VERIFY_DRAIN_TIMEOUT_MS");
+        const long n = v ? std::atol(v) : 10000;
+        return n >= 100 ? (int)n : 10000;
+    }();
+    return ms;
+}
+
 // STRATA_VERIFY_STEPPED: no kernel of the window reads a host store while it runs, and no host reads a kernel's store
 // while it runs - every flag is raised before the segment that waits on it is submitted, and the host reads a
 // segment's rings and payload after the segment drained. So the window's mapped buffers need no uncached host memory
@@ -293,11 +304,13 @@ void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
-            const bool done = v->release_gpu_waits(10000);
-            if (f != nullptr)
-                std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n",
-                             done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
-                                  : "did not finish within 10 s");
+            const bool done = v->release_gpu_waits(verify_drain_timeout_ms());
+            if (f != nullptr) {
+                std::string msg = done
+                    ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms")
+                    : ("did not finish within " + std::to_string(verify_drain_timeout_ms() / 1000) + " s");
+                std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n", msg.c_str());
+            }
         }
     if (f != nullptr) std::fflush(f);
 }
@@ -339,16 +352,28 @@ bool Verifier::release_gpu_waits(int timeout_ms) try {
     _mm_sfence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    // SYCL port: no cudaStreamQuery; a queue with nothing left to run reports ext_oneapi_empty()
-    for (dpct::queue_ptr q : {cs_, copy_}) {
-        if (q == nullptr) continue;
-        while (!q->ext_oneapi_empty()) {
-            if (ms_since(t0) > timeout_ms) {
-                trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
-                return false;
+    // SYCL port: on Level Zero / B580, ext_oneapi_empty() can report empty before kernels retire
+    // (DPCT_CHECK_ERROR of ext_oneapi_empty() is always 0).  Retry with exponential backoff so a transient
+    // queue-stall under PCIe expert pressure does not immediately false-positive into device loss.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const Clock::time_point a0 = Clock::now();
+        for (dpct::queue_ptr q : {cs_, copy_}) {
+            if (q == nullptr) continue;
+            while (!q->ext_oneapi_empty()) {
+                if (ms_since(t0) > timeout_ms) {
+                    if (attempt < 2) {
+                        trace_ev("RELEASE-RETRY", -1, -1, attempt);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10 * (1 << attempt)));
+                        break;   // retry this queue
+                    }
+                    trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        // if we get here without breaking, all queues drained
+        break;
     }
     trace_ev("RELEASE-DRAINED", -1, -1, (int64_t) ms_since(t0));   // aux: ms the GPU took to finish once released
     return true;
@@ -495,6 +520,20 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     device_ = dpct::get_current_device_id(); // a layer split's stage on another
                                              // GPU: its streams, graphs and
                                              // buffers live there
+    // VRAM headroom guard: refuse to start the verify window when free VRAM is too low
+    // for the window's device buffers, to avoid Level Zero OUT_OF_DEVICE_MEMORY
+    // (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY -> device lost) under PCIe expert pressure.
+    {
+        size_t free_b = 0, total_b = 0;
+        dpct::get_current_device().get_memory_info(free_b, total_b);
+        const uint64_t headroom_mib = (uint64_t)(free_b >> 20);
+        if (headroom_mib < 512) {
+            err = "verify: only " + std::to_string(headroom_mib) + " MiB free VRAM on device " +
+                  std::to_string(device_) + " (< 512 MiB headroom); the verify window cannot safely allocate "
+                  "device buffers (raise headroom with a smaller --expert-cache, --max-context, or --kv q4_0)";
+            return false;
+        }
+    }
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     wt_ = &wt;
     g_ = &g;
@@ -2459,7 +2498,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         }
         ~NextLaunch() {
             if (th.joinable()) th.join();
-            if (next != nullptr && !handed) (void) next->release_gpu_waits(10000);
+            if (next != nullptr && !handed) (void) next->release_gpu_waits(verify_drain_timeout_ms());
         }
     } nl;
     if (chain) {
@@ -2517,7 +2556,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 trace_ev("TIMEOUT", k, l, (int64_t) !cs_->ext_oneapi_empty());   // SYCL port: 1 = still running
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
-                    const bool drained = release_gpu_waits(10000);
+                    const bool drained = release_gpu_waits(verify_drain_timeout_ms());
                     trace_dump(stderr);   // ... and after it: did the GPU move once its waits were raised?
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
                     return false;
@@ -2884,7 +2923,7 @@ void Verifier::fetch_dma(void *ctx, const uint8_t *const *src, int n,
             DPCT1001: The statement could not be removed.
             */
             std::fflush(stderr);
-            v->release_gpu_waits(10000);
+            v->release_gpu_waits(verify_drain_timeout_ms());
             std::abort();
         }
     }
@@ -2984,7 +3023,7 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
         if ((++spins & 1023u) != 0) continue;
         if (Clock::now() - t0 > std::chrono::seconds(20)) {
             err = "verify: the adaptive tier's copies for layer " + std::to_string(layer) + " never landed" +
-                  released_note(release_gpu_waits(10000));
+                  released_note(release_gpu_waits(verify_drain_timeout_ms()));
             return false;
         }
     }
@@ -3640,7 +3679,7 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
                 // SYCL port fix: do not abort early on ext_oneapi_empty() on Level Zero / B580
             }
             if (now - a > strata_ring_timeout()) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
+                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(verify_drain_timeout_ms()));
                 return false;
             }
         }
@@ -3896,7 +3935,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void *user, std::string &err) try {
                     return -1;
                 }
                 if (now - b_last_ > strata_ring_timeout()) {
-                    err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) + released_note(release_gpu_waits(10000));
+                    err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) + released_note(release_gpu_waits(verify_drain_timeout_ms()));
                     b_running_ = false;
                     return -1;
                 }
@@ -4222,7 +4261,7 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
             }
             if (now - fl_since_ms_ > 20000.0) {   // #267: no spin kernel may outlive the engine
                 trace_ev("TIMEOUT", fl_k_, l, 0);
-                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(10000));
+                err = "verify: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(verify_drain_timeout_ms()));
                 return -1;
             }
             return 0;
@@ -4308,7 +4347,7 @@ bool Verifier::done(std::string &err) try {
             (void)DPCT_CHECK_ERROR(cs_->ext_oneapi_empty());
         }
         if (now - fl_since_ms_ > 20000.0)   // every layer served, and the graph still runs: #267 as above
-            err = "verify: the window never finished" + released_note(release_gpu_waits(10000));
+            err = "verify: the window never finished" + released_note(release_gpu_waits(verify_drain_timeout_ms()));
         return false;
     }
     if (q != 0) {
