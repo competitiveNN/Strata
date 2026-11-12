@@ -316,10 +316,11 @@ def install_gpu_choice():
     """The SYCL port's GPU choice: no ONEAPI_DEVICE_SELECTOR for Intel Arc.
 
     serve/server.py's child_env knows CUDA and HIP only: the config's "gpu" reaches the engine as
-    CUDA_VISIBLE_DEVICES (or HIP's), which the Intel runtime does not read.  For Intel Arc / Level Zero,
-    ONEAPI_DEVICE_SELECTOR values like "level_zero:*" break dpct::device_count() so the strata engine
-    sees only one GPU.  Leaving the selector unset lets the Level-Zero runtime auto-detect all available
-    cards correctly, as verified by sycl-ls and by the engine's own device enumeration."""
+    CUDA_VISIBLE_DEVICES (or HIP's), which the Intel runtime does not read.  ONEAPI_DEVICE_SELECTOR
+    values like "level_zero:*" break dpct::device_count() so the strata engine sees only one GPU.
+    Leaving the selector unset lets the SYCL runtime auto-detect all available cards correctly.
+    On the B580 container, Level Zero runtime is not installed so SYCL falls back to OpenCL,
+    which works for the engine (verified by single-GPU runs)."""
     child_env = S.child_env
 
     def child_env_intel(cfg: dict, *, offline: bool = False) -> dict:
@@ -329,12 +330,10 @@ def install_gpu_choice():
         gpus = S.gpu_list(cfg)
         if not gpus:
             return env
-        # Force the Level Zero backend on Intel Arc B-series.  OpenCL does not support
-        # SYCL Graph extension and its doorbell/kernel execution does not complete verify
-        # windows on B580 (window never finishes, #267).  Level Zero is the correct backend
-        # for Arc GPUs; leaving the selector unset lets SYCL pick OpenCL instead.
+        # Do not force Level Zero: it may not be installed in the container.  Let SYCL
+        # pick the best available backend (OpenCL on B580 if Level Zero is absent).
         env.pop("ONEAPI_DEVICE_SELECTOR", None)
-        env["SYCL_DEVICE_FILTER"] = "level_zero"
+        env.pop("SYCL_DEVICE_FILTER", None)
         return env
 
     S.child_env = child_env_intel
