@@ -330,10 +330,10 @@ def install_gpu_choice():
         gpus = S.gpu_list(cfg)
         if not gpus:
             return env
-        # Do not force Level Zero: it may not be installed in the container.  Let SYCL
-        # pick the best available backend (OpenCL on B580 if Level Zero is absent).
+        # Force Level Zero for Intel Arc B580 (OpenCL backend breaks SYCL Graph).
+        # Remove ONEAPI_DEVICE_SELECTOR which breaks dpct::device_count() (engine sees only one GPU).
+        env["SYCL_DEVICE_FILTER"] = "level_zero"
         env.pop("ONEAPI_DEVICE_SELECTOR", None)
-        env.pop("SYCL_DEVICE_FILTER", None)
         return env
 
     S.child_env = child_env_intel

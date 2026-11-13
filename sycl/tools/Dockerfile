@@ -4,6 +4,7 @@
 FROM ghcr.io/snailium/llama.cpp-sycl-intel-b70/llama-sycl-b70:stable
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       intel-oneapi-dpcpp-ct ninja-build unzip python3-pip python3-venv rsync \
+      libze1 libze-intel-gpu1 intel-opencl-icd \
     && rm -rf /var/lib/apt/lists/*
-ENV ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ZES_ENABLE_SYSMAN=1
+ENV SYCL_CACHE_PERSISTENT=0 ZES_ENABLE_SYSMAN=1
 ENTRYPOINT ["/bin/bash", "-lc"]
