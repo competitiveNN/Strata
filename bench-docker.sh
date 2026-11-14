@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "Starting Strata server container for stress benchmarking on dual B580 GPUs..."
 CONTAINER_ID=$(podman run -d --net=host --device /dev/dri \
-  -v "$ROOT":/work \
+  -v "$ROOT":/work:Z \
   --entrypoint bash \
   localhost/strata-sycl-b580:latest \
   -c "cd /work/strata-src && ./run-swift-iq3_xxs.sh")

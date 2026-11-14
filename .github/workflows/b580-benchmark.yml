@@ -27,6 +27,12 @@ jobs:
           RUNS=3 WARMUP=1 MAX_TOKENS=64 ./bench-docker.sh
           # Run enhanced concurrency benchmark
           python3 benchmark_stress.py --concurrency 2 --runs 3 --max-tokens 64
+          # Run context scaling stress test (e.g. 2048 prompt tokens)
+          python3 benchmark_stress.py --prompt-tokens 2048 --max-tokens 32 --runs 2
+          # Run dynamic batching and memory fragmentation stress test
+          python3 benchmark_stress.py --batch-stress --runs 5 --max-tokens 128
+          # Run variable batch sizes endurance test
+          python3 benchmark_stress.py --batch-sizes 1,2,4,8 --runs 3 --max-tokens 64
 
       - name: Archive benchmark telemetry & logs
         if: always()
