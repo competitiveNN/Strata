@@ -1,0 +1,36 @@
+name: B580 Dual-GPU Strata Benchmarks
+
+on:
+  push:
+    branches: [ main, perf/* ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    runs-on: [self-hosted, intel-arc, b580, multi-gpu]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify GPU environment and drivers
+        run: |
+          sycl-ls
+          rocminfo || true
+          lspci | grep -i vga
+
+      - name: Run automated stress benchmark
+        run: |
+          chmod +x bench-docker.sh serve-docker.sh
+          # Run benchmark container wrapper with 3 test runs
+          RUNS=3 WARMUP=1 MAX_TOKENS=64 ./bench-docker.sh
+
+      - name: Archive benchmark telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b580-benchmark-logs
+          path: |
+            *.log
+            strata-swift-iq3_xxs.log
