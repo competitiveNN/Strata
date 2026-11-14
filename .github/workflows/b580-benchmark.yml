@@ -17,16 +17,18 @@ jobs:
       - name: Verify GPU environment and drivers
         run: |
           sycl-ls
-          rocminfo || true
+          xpu-smi discovery || true
           lspci | grep -i vga
 
-      - name: Run automated stress benchmark
+      - name: Run automated stress and concurrency benchmark
         run: |
           chmod +x bench-docker.sh serve-docker.sh
-          # Run benchmark container wrapper with 3 test runs
+          # Run benchmark container wrapper with concurrency and threshold reporting
           RUNS=3 WARMUP=1 MAX_TOKENS=64 ./bench-docker.sh
+          # Run enhanced concurrency benchmark
+          python3 benchmark_stress.py --concurrency 2 --runs 3 --max-tokens 64
 
-      - name: Archive benchmark telemetry
+      - name: Archive benchmark telemetry & logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
