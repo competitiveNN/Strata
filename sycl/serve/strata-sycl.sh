@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd)                 # the repo
 root=${STRATA_SYCL_ROOT:-$(dirname "$here")}
 repo_in=/work/$(basename "$here")
 name=${STRATA_SYCL_NAME:-strata-sycl-serve}
-docker rm -f "$name" >/dev/null 2>&1 || true              # a container left behind by a killed server
+podman rm -f "$name" >/dev/null 2>&1 || true              # a container left behind by a killed server
 args=""
 for a in "$@"; do args+=" $(printf '%q' "$a")"; done
 # the port's run-time switches: the device-built verify plan, and no host handshakes in it. NO_HOST is for a card on
@@ -43,10 +43,10 @@ for k in "${!setting[@]}"; do
 done
 shm=()
 if [ "${STRATA_SYCL_SHM:-1}" != 0 ] && [ -d /dev/shm ]; then shm=(-v /dev/shm:/dev/shm); fi
-exec docker run --rm -i --name "$name" --device /dev/dri --oom-score-adj 1000 --stop-timeout 30 --no-healthcheck \
+exec podman run --entrypoint /bin/bash --rm --security-opt label=disable -i --name "$name" --device /dev/dri --oom-score-adj 1000 --stop-timeout 30 --no-healthcheck \
     --ulimit memlock=-1 \
     -v "$root:/work" \
     "${shm[@]}" \
     "${envs[@]}" \
     "${STRATA_SYCL_IMAGE:-strata-sycl-dev}" \
-    "cd $repo_in && exec ${STRATA_SYCL_BIN:-build-sycl-aot/strata}$args"
+    -c "cd $repo_in && exec ${STRATA_SYCL_BIN:-build-sycl-aot/strata}$args"

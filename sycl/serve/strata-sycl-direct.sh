@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
-# Direct execution of the SYCL engine (runs inside the strata-sycl-dev container).
-# This is used when the server is already running inside the container.
+# Direct execution of the SYCL engine inside the strata-sycl-dev container.
+# The oneAPI runtime is set by the image's ENV (LD_LIBRARY_PATH), so no
+# setvars.sh is needed -- and must not be run here: the image's /opt/intel
+# level-zero copy is glibc-incompatible with this Ubuntu 24.04 base.
 set -euo pipefail
-
-# Source oneAPI environment (use default version, not --force which picks old one)
-source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
-
-# The repo is at /work/strata-src (mounted from host)
 cd /work/strata-src
-
-# Engine binary
 exec ./build-sycl-aot/strata "$@"
