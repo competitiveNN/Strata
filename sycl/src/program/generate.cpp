@@ -24,6 +24,9 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include <dlfcn.h>
+#include <level_zero/ze_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/uc_probe.hpp"
 #include "strata/pipeline_auto.hpp"
@@ -7593,14 +7596,37 @@ int main(int argc, char **argv) try {
                 meaningful in the migrated code and was removed or replaced with
                 0. You may need to check the migrated code.
                 */
-                if (DPCT_CHECK_ERROR(hh = (float *)sycl::malloc_host(
-                                         hb, dpct::get_in_order_queue())) !=
-                        0 ||
-                    DPCT_CHECK_ERROR(*(void **)&h = (float *)hh) != 0) {
+                // Prefer an uncached host allocation for the cross-device hand-off: a cached host buffer written by
+                // one device is not reliably observed by the other (the verify window never finishes otherwise).
+                bool handoff_uncached = false;
+                {
+                    void* zh = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
+                    if (!zh) zh = dlopen("libze_loader.so.1", RTLD_NOW);
+                    if (zh) {
+                        auto sym = [&](const char* n) { return dlsym(zh, n); };
+                        auto zeMemAllocHost = (ze_result_t (*)(ze_context_handle_t, const ze_host_mem_alloc_desc_t*, size_t, size_t, void**)) sym("zeMemAllocHost");
+                        if (zeMemAllocHost) {
+                            auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dpct::get_in_order_queue().get_context());
+                            ze_host_mem_alloc_desc_t desc = { ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED };
+                             ze_result_t _zr = zeMemAllocHost(zctx, &desc, hb, 0, (void**)&hh);
+                             if (_zr == ZE_RESULT_SUCCESS && hh != nullptr) handoff_uncached = true;
+                             std::fprintf(stderr, "strata serve: uncached hand-off alloc: result=%d ptr=%p\n", (int)_zr, (void*)hh);
+                        }
+                    }
+                }
+                if (!handoff_uncached &&
+                    (DPCT_CHECK_ERROR(hh = (float *)sycl::malloc_host(
+                                          hb, dpct::get_in_order_queue())) != 0)) {
+                    std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
+                    return 1;
+                }
+                if (DPCT_CHECK_ERROR(*(void **)&h = (float *)hh) != 0) {
                     std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
                     return 1;
                 }
                 std::memset(hh, 0, hb);
+                if (handoff_uncached)
+                    std::fprintf(stderr, "strata serve: layer-split hand-off uses uncached host memory\n");
             }
             // STRATA_SPLIT_OVERLAP=1 (opt-in; measured on 2x RX 7900 XTX only): a ready word per hand-off, raised by the
             // writing stage's GPU, so the next stage's window is launched early and the host never syncs between

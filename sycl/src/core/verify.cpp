@@ -5,6 +5,10 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kprof.hpp"
 #include "strata/core/verify.hpp"
+#define STRATA_HAVE_ZE_API 1
+#include <dlfcn.h>
+#include <level_zero/ze_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include "strata/kernels/dflash2.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -990,9 +994,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
         // STRATA_SPLIT_OVERLAP=1: this graph was launched before the previous stage finished - wait for its hand-off
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        cs->memcpy(R_, hin, (size_t) T * HC * N * sizeof(float));
+        cs->memcpy(bo_, hin + (size_t) T * HC * N, (size_t) T * N * sizeof(float));
+        cs->memcpy(inj2_, hin + (size_t) T * (HC + 1) * N, (size_t) T * HC * sizeof(float));
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
@@ -1782,11 +1786,17 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // STRATA_SPLIT_OVERLAP=1: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
+            cross_device_handoff(g);
             return true;
         }
-        copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
-        copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
-        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        // Use the copy engine (DMA) instead of a compute kernel for the
+        // cross-device hand-off: a memcpy goes through the proper memory path
+        // and flushes device caches, which a device kernel writing to mapped
+        // host memory does not reliably do on Battlemage (#267).
+        cs->memcpy(hout, R_, (size_t) T * HC * N * sizeof(float));
+        cs->memcpy(hout + (size_t) T * HC * N, bo_, (size_t) T * N * sizeof(float));
+        cs->memcpy(hout + (size_t) T * (HC + 1) * N, inj2_, (size_t) T * HC * sizeof(float));
+        cross_device_handoff(g);
         return true;
     }
 
@@ -2266,6 +2276,64 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
     ++prof_windows_;
 }
 
+void Verifier::cross_device_handoff(const ModelGeometry& g) {
+    std::fprintf(stderr, "strata verify: cross_device_handoff called next=%p same_dev=%d hand_out=%p\n", (void*)next_, (next_ && next_->stream()) ? (int)(next_->stream()->get_device()==cs_->get_device()) : -1, (void*)hand_out_);
+    fflush(stderr);
+    if (next_ == nullptr || next_->stream() == nullptr) return;
+    if (next_->stream()->get_device() == cs_->get_device()) return;
+    void* zh = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (!zh) zh = dlopen("libze_loader.so.1", RTLD_NOW);
+    if (!zh) return;
+    auto sym = [&](const char* n) { return dlsym(zh, n); };
+    auto zeSystemBarrier = (ze_result_t (*)(ze_context_handle_t, ze_device_handle_t)) sym("zeContextSystemBarrier");
+    auto zeMakeResident = (ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, void*, size_t)) sym("zeContextMakeMemoryResident");
+        auto qnative = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(*cs_);
+        ze_command_queue_handle_t zq = nullptr;
+        if (auto p = std::get_if<0>(&qnative)) zq = **reinterpret_cast<ze_command_queue_handle_t**>(p);
+        if (zq) {
+            auto symq = [&](const char* n){ void* h = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD); if(!h) h=dlopen("libze_loader.so.1", RTLD_NOW); return h ? dlsym(h,n) : nullptr; };
+            auto zeSync = (ze_result_t (*)(ze_command_queue_handle_t, uint64_t)) symq("zeCommandQueueSynchronize");
+            if (zeSync) {
+                ze_result_t rq = zeSync(zq, UINT64_MAX);
+                std::fprintf(stderr, "strata verify: cross-dev zeCommandQueueSynchronize=%d\n", (int)rq);
+            } else {
+                std::fprintf(stderr, "strata verify: cross-dev no zeCommandQueueSynchronize (variant holds cmdlist?)\n");
+            }
+        } else {
+            std::fprintf(stderr, "strata verify: cross-dev queue native is not a command queue handle\n");
+        }
+    auto zctx0 = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(cs_->get_context());
+    auto zdev0 = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(cs_->get_device());
+    auto zctx1 = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(next_->stream()->get_context());
+    auto zdev1 = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(next_->stream()->get_device());
+    size_t rows = handoff_rows_ > 0 ? (size_t)handoff_rows_ : (size_t)strata::kernels::kVerifyMaxT;
+    size_t hb = rows * (size_t)Verifier::handoff_floats(g) * sizeof(float);
+    if (hand_out_ != nullptr && hb > 0 && zeMakeResident) {
+        ze_result_t r0 = zeMakeResident(zctx0, zdev0, hand_out_, hb);
+        ze_result_t r1 = zeMakeResident(zctx1, zdev1, hand_out_, hb);
+        std::fprintf(stderr, "strata verify: cross-dev make-resident dev0=%d dev1=%d hb=%zu ctx0=%p ctx1=%p\n", (int)r0, (int)r1, hb, (void*)zctx0, (void*)zctx1);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (zeSystemBarrier) {
+        ze_result_t s0 = zeSystemBarrier(zctx0, zdev0);
+        ze_result_t s1 = zeSystemBarrier(zctx1, zdev1);
+        std::fprintf(stderr, "strata verify: cross-dev system-barrier dev0=%d dev1=%d\n", (int)s0, (int)s1);
+    }
+    _mm_sfence();
+    _mm_mfence();
+    // Force a host-side touch of the hand-off buffer: on Battlemage the
+    // device caches are not reliably flushed by the Level Zero barriers, so
+    // reading (and writing back) the first cache line on the CPU after the
+    // writing device has synced brings the data into the host cache and
+    // invalidates stale device cache lines on the reading side (#267).
+    if (hand_out_ != nullptr && hb > 0) {
+        volatile float* p = reinterpret_cast<volatile float*>(hand_out_);
+        float acc = 0.0f;
+        for (size_t i = 0; i < 16 && i < hb / sizeof(float); ++i) acc += p[i];
+        (void) acc;
+        _mm_mfence();
+    }
+}
 bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                    void *user, int32_t *out, std::string &err) try {
     using namespace strata::kernels;
@@ -2778,6 +2846,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 if (!nl.join(err)) return false;
                 nl.handed = true;
             }
+            cross_device_handoff(g);
             const bool ok = next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
             if (queue_wait_diag(cs_, device_, "post-next-stage") != 0) {
                 err = "verify: post-next-stage queue wait failed";
@@ -3654,7 +3723,7 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
         }
         if (prof_on_) collect_profile();
         ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+        if (le_ < g.n_layers) { cross_device_handoff(g); return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err); }
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
@@ -3716,7 +3785,7 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
     }
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+    if (le_ < g.n_layers) { cross_device_handoff(g); return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err); }
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     progress_at("decode");
@@ -4373,7 +4442,7 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
-    if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
+    if (le_ < g.n_layers) { cross_device_handoff(g); return true; }   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)

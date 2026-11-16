@@ -288,6 +288,7 @@ public:
     /// the configuration that measures token-identical to the serial path.  Before `capture_all`.
     void set_self_commit_off(bool on) { self_commit_off_ = on; }
     dpct::queue_ptr stream() const { return cs_; }
+    void cross_device_handoff(const ModelGeometry& g);
     int device() const { return device_; }
     /// Non-blocking stream wait via ext_oneapi_empty() polling: avoids blocking cs->wait() on B580/BMG-G21
     /// that can cause UR_RESULT_ERROR_DEVICE_LOST or UR_RESULT_ERROR_UNINITIALIZED.  Returns 0 on success,

@@ -2684,7 +2684,7 @@ void handoff_publish(float *dst, const float *a, int64_t na, const float *b, int
             sycl::ext::oneapi::experimental::use_root_sync};
         strata::q_of(stream)
             ->parallel_for<dpct_kernel_name<class handoff_publish_kernel_2f9e1b>>(
-                sycl::nd_range<3>(sycl::range(blocks, 1, 1), sycl::range(256, 1, 1)),
+                sycl::nd_range<3>(sycl::range((size_t)blocks * 256, 1, 1), sycl::range(256, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     handoff_publish_kernel(dst, a, na, b, nb, c, nc, counter, flag, drop);
                 });
