@@ -2288,8 +2288,10 @@ void Verifier::cross_device_handoff(const ModelGeometry& g) {
     auto zeSystemBarrier = (ze_result_t (*)(ze_context_handle_t, ze_device_handle_t)) sym("zeContextSystemBarrier");
     auto zeMakeResident = (ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, void*, size_t)) sym("zeContextMakeMemoryResident");
         auto qnative = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(*cs_);
+        std::fprintf(stderr, "strata verify: cross-dev native variant index=%zu\n", qnative.index());
         ze_command_queue_handle_t zq = nullptr;
-        if (auto p = std::get_if<0>(&qnative)) zq = **reinterpret_cast<ze_command_queue_handle_t**>(p);
+        if (auto p = std::get_if<0>(&qnative)) { zq = *p; std::fprintf(stderr, "strata verify: cross-dev native cmdqueue handle=%p\n", (void*)zq); }
+        else if (auto p = std::get_if<1>(&qnative)) { std::fprintf(stderr, "strata verify: cross-dev native cmdlist handle=%p (no queue sync)\n", (void*)*p); }
         if (zq) {
             auto symq = [&](const char* n){ void* h = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD); if(!h) h=dlopen("libze_loader.so.1", RTLD_NOW); return h ? dlsym(h,n) : nullptr; };
             auto zeSync = (ze_result_t (*)(ze_command_queue_handle_t, uint64_t)) symq("zeCommandQueueSynchronize");
@@ -2321,17 +2323,18 @@ void Verifier::cross_device_handoff(const ModelGeometry& g) {
     }
     _mm_sfence();
     _mm_mfence();
-    // Force a host-side touch of the hand-off buffer: on Battlemage the
+    // Force a full CPU-side round-trip of the hand-off buffer: on Battlemage the
     // device caches are not reliably flushed by the Level Zero barriers, so
-    // reading (and writing back) the first cache line on the CPU after the
-    // writing device has synced brings the data into the host cache and
-    // invalidates stale device cache lines on the reading side (#267).
+    // reading the entire buffer on the CPU after the writing device has synced
+    // forces the data into host memory and invalidates stale device cache lines
+    // on the reading side (#267).
     if (hand_out_ != nullptr && hb > 0) {
-        volatile float* p = reinterpret_cast<volatile float*>(hand_out_);
-        float acc = 0.0f;
-        for (size_t i = 0; i < 16 && i < hb / sizeof(float); ++i) acc += p[i];
-        (void) acc;
+        // Full CPU memcpy round-trip to force cache coherence
+        std::vector<float> tmp(hb / sizeof(float));
+        std::memcpy(tmp.data(), hand_out_, hb);
+        std::memcpy(hand_out_, tmp.data(), hb);
         _mm_mfence();
+        std::fprintf(stderr, "strata verify: cross-dev host round-trip done hb=%zu\n", hb);
     }
 }
 bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
