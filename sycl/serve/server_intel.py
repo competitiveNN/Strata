@@ -331,8 +331,8 @@ def install_two_card_spec():
     from strata_control import intel_spec
     original = S.engine_args
 
-    def engine_args(cfg):
-        args = original(cfg)
+    def engine_args(cfg, *a, **kw):
+        args = original(cfg, *a, **kw)
         try:
             if cfg.get("backend") == "sycl" and S.layer_split_of(cfg):
                 sysfs = intel_spec.sysfs_cards()

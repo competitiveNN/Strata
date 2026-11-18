@@ -79,13 +79,23 @@ size_t device_free_bytes() try {
     // Linux (xe is Linux-only) the card's total less what this process holds (the DRM fdinfo, as for the A750/i915 below)
     // is used instead.  Like that figure it does not see other processes' memory.  Elsewhere the 0 stands.
 #if defined(__linux__)
-    if (free_b == 0 && total_b > 0)
-        if (const unsigned long long own = own_drm_local_bytes(); own < total_b) {
+    if (free_b == 0 && total_b > 0) {
+        // On multi-GPU (layer split) own_drm_local_bytes() sums ALL cards' DRM fds,
+        // charging the first card's memory to the second (#1440). When the driver
+        // cannot report per-card free memory (container without ext_intel_free_memory),
+        // assume the whole card is free and let --vram-reserve-mib handle reservation.
+        if (dpct::device_count() > 1) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "strata: the driver reports no free card memory (xe without ext_intel_free_memory); multi-GPU: assuming the whole card is free (use --vram-reserve-mib to reserve)\n");
+            free_b = total_b;
+        } else if (const unsigned long long own = own_drm_local_bytes(); own < total_b) {
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
                 std::fprintf(stderr, "strata: the driver reports no free card memory (xe without ext_intel_free_memory); sizing from the DRM fdinfo (this process holds %.2f GiB)\n", (double) own / 1073741824.0);
             free_b = (size_t) (total_b - own);
         }
+    }
 #endif
     // #1440: own_drm_local_bytes() sums every DRM fd of the process, i.e. both cards on a layer split, and would charge the
     // first card's cache to the second. With more than one GPU it runs only where the driver reports the whole card as
