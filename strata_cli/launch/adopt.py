@@ -75,7 +75,18 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     mtp = Path(data_dir) / "mtp" / "rt"
     args = ["--pack", str(pack), "--native", str(shards[0])]
     if len(shards) > 1:
-        args += ["--ple-gguf", str(shards[-1])]
+        # Find the shard that actually holds per_layer_token_embd.weight (Swift puts it in shard 1).
+        ple_shard = shards[-1]
+        for s in shards:
+            try:
+                with open(s, "rb") as f:
+                    head = f.read(32 * 1024 * 1024)
+                if b"per_layer_token_embd.weight" in head:
+                    ple_shard = s
+                    break
+            except OSError:
+                continue
+        args += ["--ple-gguf", str(ple_shard)]
     if backend == "metal":
         # a Mac: the Metal defaults metal/setup_mac.py writes for a model that streams from the SSD (one token per step, no draft layer, the GGUF mapped in place)
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",
