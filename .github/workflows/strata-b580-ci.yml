@@ -1,0 +1,60 @@
+name: Strata B580 SYCL Smoke Test
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Run Preflight Check
+        run: |
+          bash sycl/serve/strata_preflight.sh serve-working.json || true
+          echo "Preflight check completed."
+
+      - name: Run Smoke Test Wrapper Verification
+        run: |
+          python -m py_compile smoke_test_sycl.py
+          python -m py_compile engine/sycl/serve/server_intel.py
+          python -m py_compile tools/profile_regression.py
+          python -m py_compile tools/bench_metrics.py
+          python -m py_compile tools/log_analyzer.py
+          python -m py_compile tools/gen_docs.py
+          echo "Python syntax check passed successfully."
+
+      - name: Run Benchmark Metrics Parser
+        run: |
+          python tools/bench_metrics.py
+          echo "Benchmark metrics parsing completed."
+
+      - name: Run Performance Regression Profiler
+        run: |
+          python tools/profile_regression.py
+          echo "Regression profiling completed."
+
+      - name: Generate Documentation Site
+        run: |
+          python tools/gen_docs.py
+          test -f docs/index.html && echo "Docs site generated successfully."
+
+      - name: Run B580 SYCL Smoke Test (mock engine)
+        run: python smoke_test_sycl.py --engine mock --port 8080
+
+      - name: Run Log Analyzer (if log exists)
+        run: |
+          if [ -f strata_daemon.log ]; then
+            python tools/log_analyzer.py strata_daemon.log || true
+          else
+            echo "No daemon log found, skipping."
+          fi

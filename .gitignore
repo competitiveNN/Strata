@@ -127,3 +127,5 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+# generated docs site (tools/gen_docs.py, CI smoke test regenerates it)
+/docs/index.html
