@@ -45,6 +45,10 @@ public:
     bool init(GpuModel& model, const EngineOptions& opt, strata::kernels::PleTable* ple, std::string& err, const LoopAdapter* loop = nullptr);
     void destroy();
 
+    // Enable a 2-GPU layer split: this engine (stage 0, device opt.device) runs layers [0, split);
+    // model2 (a full copy on device2) runs [split, n_layers) + head. split in [1, n_layers).
+    bool enable_split(GpuModel& model2, int device2, int split, strata::kernels::PleTable* ple, std::string& err);
+
     void reset();
     int pos() const { return pos_; }
 
@@ -75,15 +79,26 @@ public:
     double last_forward_ms = 0;
 
 private:
+    struct Impl;
+
     bool forward_impl(const int* ids, int N, const Q4VisionSpan* spans, size_t n_spans, int chunk_start,
                       int n_logits, std::vector<float>* logits, std::vector<int>* top1_out, std::string& err);
+    bool init_impl(Impl& I, GpuModel& model, const EngineOptions& o, strata::kernels::PleTable* ple, const LoopAdapter* loop, std::string& err);
 
-    struct Impl;
     std::unique_ptr<Impl> p_;
     GpuModel* m_ = nullptr;
     int pos_ = 0;
     std::map<std::string, std::vector<float>> cap_;
     friend class Mixers;
+
+    // 2-GPU layer split (pipeline): stage 0 runs layers [0, split_), stage 1 runs [split_, n_layers)+head.
+    // split_ < 0 disables it (single device). Both stages hold a full model copy on their own device.
+    int split_ = -1;
+    int dev2_ = -1;
+    std::unique_ptr<Impl> p2_;
+    GpuModel* m2_ = nullptr;
+    int pos2_ = 0;
+    float* split_stage_ = nullptr;  // pinned host staging for the cross-device boundary
 };
 
 }  // namespace strata::q4lite
