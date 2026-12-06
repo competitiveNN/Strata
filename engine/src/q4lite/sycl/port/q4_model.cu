@@ -121,7 +121,14 @@ struct LoaderImpl {
         const Q4Cfg& c = m.cfg;
         const int D = c.D;
         const std::string lm = "model.language_model.";
-        if (!mat("lm_head.weight", c.V, D, m.head)) return false;
+        const int lo = std::max(0, opt.layer_lo);
+        const int hi = opt.layer_hi < 0 ? c.n_layers : std::min(opt.layer_hi, c.n_layers);
+        const bool own_head = hi >= c.n_layers;   // the last stage owns lm_head
+        const bool own_embed = (lo == 0) || opt.load_embed;   // the first stage owns embed_tokens
+        m.layer_lo = lo;
+        m.layer_hi = hi;
+        if (own_head && !mat("lm_head.weight", c.V, D, m.head)) return false;
+        if (own_embed) {
         if (opt.embed_on_host) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
             if (!t) return false;
@@ -138,12 +145,14 @@ struct LoaderImpl {
             return false;
         }
         if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
-        if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
+        }
+        if (own_head && !hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
         m.layers.assign(c.n_layers, Layer{});
         for (int il = 0; il < c.n_layers; ++il) {
             Layer& L = m.layers[il];
             const std::string p = lm + "layers." + std::to_string(il);
             L.is_full = c.is_full[il] != 0;
+            if (il < lo || il >= hi) continue;   // another stage's layers
             if (!hc(p + ".attn_hyper_connection", L.hc_attn, true) || !hc(p + ".mlp_hyper_connection", L.hc_mlp, true)) return false;
             if (L.is_full) {
                 AttnLayer& a = L.attn;
@@ -212,10 +221,21 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     layers.clear();
     size_t freeb = 0, totalb = 0;
     cudaMemGetInfo(&freeb, &totalb);
-    const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
+    // the experts of the layers this copy owns (a layer split loads only its own share of section 4).
+    // Section 4 is expert-major, so a layer range maps to a non-contiguous set of bodies; sum the
+    // owned bodies rather than the [min,max) span (which would still cover the whole section).
+    uint64_t exp_bytes = 0;
+    {
+        const int lo = std::max(0, opt.layer_lo);
+        const int hi = opt.layer_hi < 0 ? cfg.n_layers : std::min(opt.layer_hi, cfg.n_layers);
+        for (int il = lo; il < hi; ++il)
+            for (int eid = 0; eid < cfg.n_exp; ++eid)
+                exp_bytes += f.expert(il, eid).body_bytes;
+    }
+    const uint64_t need = arena_size_ + (opt.load_experts ? exp_bytes : 0) + opt.reserve_bytes;
     if (need > freeb) {
         err = "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
-              std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
+              std::to_string((opt.load_experts ? exp_bytes : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
@@ -255,6 +275,8 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         struct ExpLoc { uint64_t off, bytes; size_t k; };
         std::vector<ExpLoc> order;
         order.reserve(n);
+        const int lo = std::max(0, opt.layer_lo);
+        const int hi = opt.layer_hi < 0 ? cfg.n_layers : std::min(opt.layer_hi, cfg.n_layers);
         for (int il = 0; il < cfg.n_layers; ++il) {
             for (int eid = 0; eid < cfg.n_exp; ++eid) {
                 const auto& en = f.expert(il, eid);
@@ -271,36 +293,64 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 order.push_back({en.body_offset, en.body_bytes, k});
             }
         }
-        std::sort(order.begin(), order.end(), [](const ExpLoc& a, const ExpLoc& b) { return a.off < b.off; });
-        constexpr uint64_t kMaxChunk = 2ull << 30;
+        order.erase(std::remove_if(order.begin(), order.end(),
+                                   [&](const ExpLoc& e) { const int il = static_cast<int>(e.k / static_cast<size_t>(cfg.n_exp)); return il < lo || il >= hi; }),
+                    order.end());
         const uint64_t s4_base = f.section_offset(4);
-        size_t i0 = 0;
-        while (i0 < order.size()) {
-            const uint64_t c_off = order[i0].off;
-            uint64_t c_end = c_off;
-            size_t i1 = i0;
-            while (i1 < order.size() && (order[i1].off + order[i1].bytes - c_off <= kMaxChunk || i1 == i0)) {
-                c_end = order[i1].off + order[i1].bytes;
-                ++i1;
+        const bool partial = (lo != 0 || hi != cfg.n_layers);
+        if (partial) {
+            // Layer split: owned experts are non-contiguous in the expert-major section, so a chunk
+            // span would still bridge the whole section. Allocate one USM buffer per owned expert so
+            // each device holds only its own layers' experts. Non-owned slabs stay null (kernels skip).
+            for (const ExpLoc& ex : order) {
+                uint8_t* p = nullptr;
+                e = cudaMalloc(reinterpret_cast<void**>(&p), static_cast<size_t>(ex.bytes));
+                if (e != cudaSuccess) {
+                    err = cuda_err(e, ("cudaMalloc (expert " + std::to_string(ex.bytes >> 20) + " MiB)").c_str());
+                    cudaFreeHost(st);
+                    return false;
+                }
+                sec4_chunks_.push_back(p);
+                for (uint64_t done = 0; done < ex.bytes; done += kStage) {
+                    const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, ex.bytes - done));
+                    if (!f.reader().read_at(s4_base + ex.off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
+                    e = cudaMemcpy(p + done, L.stage, nb, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert)"); cudaFreeHost(st); return false; }
+                }
+                slabs[ex.k] = p;
+                expert_bytes += ex.bytes;
             }
-            const uint64_t c_len = c_end - c_off;
-            uint8_t* c_ptr = nullptr;
-            e = cudaMalloc(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
-            if (e != cudaSuccess) {
-                err = cuda_err(e, ("cudaMalloc (expert chunk " + std::to_string(c_len >> 20) + " MiB)").c_str());
-                cudaFreeHost(st);
-                return false;
+        } else {
+            std::sort(order.begin(), order.end(), [](const ExpLoc& a, const ExpLoc& b) { return a.off < b.off; });
+            constexpr uint64_t kMaxChunk = 2ull << 30;
+            size_t i0 = 0;
+            while (i0 < order.size()) {
+                const uint64_t c_off = order[i0].off;
+                uint64_t c_end = c_off;
+                size_t i1 = i0;
+                while (i1 < order.size() && (order[i1].off + order[i1].bytes - c_off <= kMaxChunk || i1 == i0)) {
+                    c_end = order[i1].off + order[i1].bytes;
+                    ++i1;
+                }
+                const uint64_t c_len = c_end - c_off;
+                uint8_t* c_ptr = nullptr;
+                e = cudaMalloc(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
+                if (e != cudaSuccess) {
+                    err = cuda_err(e, ("cudaMalloc (expert chunk " + std::to_string(c_len >> 20) + " MiB)").c_str());
+                    cudaFreeHost(st);
+                    return false;
+                }
+                sec4_chunks_.push_back(c_ptr);
+                for (uint64_t done = 0; done < c_len; done += kStage) {
+                    const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
+                    if (!f.reader().read_at(s4_base + c_off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
+                    e = cudaMemcpy(c_ptr + done, L.stage, nb, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert chunk)"); cudaFreeHost(st); return false; }
+                }
+                for (size_t j = i0; j < i1; ++j) slabs[order[j].k] = c_ptr + (order[j].off - c_off);
+                expert_bytes += c_len;
+                i0 = i1;
             }
-            sec4_chunks_.push_back(c_ptr);
-            for (uint64_t done = 0; done < c_len; done += kStage) {
-                const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
-                if (!f.reader().read_at(s4_base + c_off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
-                e = cudaMemcpy(c_ptr + done, L.stage, nb, cudaMemcpyHostToDevice);
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert chunk)"); cudaFreeHost(st); return false; }
-            }
-            for (size_t j = i0; j < i1; ++j) slabs[order[j].k] = c_ptr + (order[j].off - c_off);
-            expert_bytes += c_len;
-            i0 = i1;
         }
         d_sec4 = sec4_chunks_.empty() ? nullptr : sec4_chunks_[0];
 #else

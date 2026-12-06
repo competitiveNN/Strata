@@ -36,15 +36,18 @@ public:
         global_ = true;
 
         const int nl = c.n_layers;
-        const int total_slots = nl + extra_passes_ * 16;
+        lo_ = m.layer_lo;
+        const int hi_ = m.layer_hi > m.layer_lo ? m.layer_hi : m.layer_lo + 1;
+        const int n_owned = hi_ - lo_;
+        const int total_slots = n_owned + extra_passes_ * 16;
         gdn_.assign(total_slots, {});
         attn_.assign(total_slots, {});
         pos_.assign(total_slots, 0);
         pending_n_.assign(total_slots, 0);
 
         auto slot_layer = [&](int slot) -> int {
-            if (slot < nl) return slot;
-            return 12 + ((slot - nl) % 16);
+            if (slot < n_owned) return lo_ + slot;
+            return 12 + ((slot - n_owned) % 16);
         };
 
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
@@ -126,8 +129,9 @@ public:
     }
 
     int slot_of(int il, int pass) const {
-        if (pass <= 0) return il;
-        return m_->cfg.n_layers + (pass - 1) * 16 + (il - 12);
+        const int n_owned = (m_->layer_hi > m_->layer_lo ? m_->layer_hi : m_->layer_lo + 1) - m_->layer_lo;
+        if (pass <= 0) return il - m_->layer_lo;
+        return n_owned + (pass - 1) * 16 + (il - 12);
     }
 
     bool gdn(int il, const float* x, const void* act_rot, bool act_q8, int N, int pos0, float* y, cudaStream_t s, std::string& err, int pass) override {
@@ -240,6 +244,7 @@ private:
     std::vector<int> pos_;
     std::vector<int> pending_n_;
     int maxn_ = 0, max_ctx_ = 0, D_ = 0, extra_passes_ = 0;
+int lo_ = 0;   // the first layer this mixer copy owns (2-GPU layer split)
     bool verify_mode_ = false, global_ = false;
     cudaStream_t last_stream_ = nullptr;
     void* arena_ = nullptr;

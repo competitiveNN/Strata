@@ -39,6 +39,7 @@ struct Opts {
     std::vector<std::string> image_paths;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
     int mtp_steps = 2, loop_passes = -1;
+    int device2 = 1, split = -1;  // 2-GPU layer split: stage 1 on device2 runs layers [split, n_layers)
     bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
     bool act_q8 = false, mtp_check = false, vision_check = false;
 };
@@ -71,6 +72,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
+        else if (a == "--device2") o.device2 = std::atoi(next());
+        else if (a == "--split") o.split = std::atoi(next());
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--act-q8") {
             if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) o.act_q8 = std::atoi(next()) != 0;
@@ -363,7 +366,7 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.model.empty()) {
-        std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] MODE\n");
+        std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--split N --device2 D] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] MODE\n");
         return 2;
     }
 
@@ -399,12 +402,41 @@ int main(int argc, char** argv) {
     LoadOptions lo;
     lo.device = o.device;
     lo.reserve_bytes = 1536ull << 20;
+    lo.layer_hi = o.split >= 1 ? o.split : -1;   // stage 0 holds the layers [0, split) + the embeddings
+    if (const char* rv = std::getenv("STRATA_Q4_RESERVE_MIB")) lo.reserve_bytes = (uint64_t)std::atoll(rv) << 20;
+    if (const char* eh = std::getenv("STRATA_Q4_EMBED_HOST")) lo.embed_on_host = eh[0] != '0';
+    if (const char* le = std::getenv("STRATA_Q4_LOAD_EXPERTS")) lo.load_experts = le[0] != '0';
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
         std::fprintf(stderr, "pack: %s\n", err.c_str());
         return 1;
     }
     std::printf("%s, packed S8 %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
+
+    // Second full model copy on device2 for the 2-GPU layer split (stage 1).
+    GpuModel model2;
+    const bool split = o.split >= 1;
+    if (split) {
+        LoadOptions lo2 = lo;
+        lo2.device = o.device2;
+        lo2.layer_lo = o.split;      // stage 1 holds the layers [split, n_layers) + the head
+        lo2.layer_hi = -1;
+        lo2.load_embed = !o.mtp_path.empty();   // the MTP drafter runs on stage 1 and needs the embeddings
+        if (!model2.load(f, lo2, err)) { std::fprintf(stderr, "load2: %s\n", err.c_str()); return 1; }
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !model2.build_packed_s8(2ull << 30, err)) {
+            std::fprintf(stderr, "pack2: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("stage1 model on device %d, packed S8 %.2f GiB\n", o.device2, model2.packed_bytes / 1073741824.0);
+        cudaSetDevice(o.device2);
+        size_t f2 = 0, t2 = 0;
+        cudaMemGetInfo(&f2, &t2);
+        std::printf("stage1 VRAM after load (device %d): %.2f / %.2f GiB used, free %.2f GiB\n",
+                    o.device2, (t2 - f2) / 1073741824.0, t2 / 1073741824.0, f2 / 1073741824.0);
+        std::fflush(stdout);
+        cudaSetDevice(o.device);
+    }
+    const int mtp_dev = split ? o.device2 : o.device;
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
@@ -425,7 +457,7 @@ int main(int argc, char** argv) {
 
     MtpModel mtp_mod;
     if (!o.mtp_path.empty()) {
-        if (!mtp_mod.load(o.mtp_path, o.device, err)) {
+        if (!mtp_mod.load(o.mtp_path, mtp_dev, err)) {
             std::fprintf(stderr, "MTP load: %s\n", err.c_str());
             return 1;
         }
@@ -460,10 +492,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "engine: %s\n", err.c_str());
             return 1;
         }
+        if (split && !eng.enable_split(model2, o.device2, o.split, o.ple.empty() ? nullptr : &ple, err)) {
+            std::fprintf(stderr, "enable_split: %s\n", err.c_str());
+            return 1;
+        }
         std::unique_ptr<MtpEngine> mtp_eng;
         if (mtp_mod.loaded()) {
             mtp_eng.reset(new MtpEngine);
-            if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err)) {
+            if (!mtp_eng->init(split ? model2 : model, mtp_mod, o.max_tokens, eo.max_ctx, mtp_dev, err)) {
                 std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
                 return 1;
             }
@@ -473,18 +509,29 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&free_b, &total_b);
         std::printf("VRAM ready: %.2f / %.2f GiB used (max_ctx=%d, chunk=%d, act_q8=%d)\n",
                     (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, eo.max_ctx, eo.max_tokens, eo.act_q8 ? 1 : 0);
+        if (split) {
+            cudaSetDevice(o.device2);
+            cudaMemGetInfo(&free_b, &total_b);
+            std::printf("VRAM stage1 (device %d): %.2f / %.2f GiB used\n", o.device2, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0);
+            cudaSetDevice(o.device);
+        }
 
         // Warmup
         {
             std::vector<int> warm(std::min(256, o.max_tokens), 872);
             std::vector<int> t1;
             eng.reset();
-            eng.forward_top1(warm.data(), static_cast<int>(warm.size()), t1, err);
+            if (!eng.forward_top1(warm.data(), static_cast<int>(warm.size()), t1, err)) {
+                std::fprintf(stderr, "bench warmup: %s\n", err.c_str());
+                return 1;
+            }
+            if (t1.empty()) { std::fprintf(stderr, "bench warmup: no logits\n"); return 1; }
             int tok = t1.back();
             for (int i = 0; i < 4; ++i) { eng.forward_top1(&tok, 1, t1, err); tok = t1[0]; }
         }
 
         float* d_r39_save = nullptr;
+        cudaSetDevice(mtp_dev);
         cudaMalloc(reinterpret_cast<void**>(&d_r39_save), static_cast<size_t>(model.cfg.hcD()) * sizeof(float));
 
         for (int p_len : ctxs) {
@@ -533,6 +580,7 @@ int main(int argc, char** argv) {
             int first_tok = 0;
             std::vector<float> h_last_r39;
             const auto mp0 = std::chrono::steady_clock::now();
+            cudaSetDevice(mtp_dev);
             if (!prefill_prompt_with_mtp(eng, mtp_eng.get(), prompt.data(), p_len, o.max_tokens, nullptr, 0, first_tok, h_last_r39, model.cfg.hcD(), err)) {
                 std::fprintf(stderr, "bench mtp prefill: %s\n", err.c_str());
                 return 1;
@@ -577,10 +625,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "engine: %s\n", err.c_str());
         return 1;
     }
+    if (split && !eng.enable_split(model2, o.device2, o.split, o.ple.empty() ? nullptr : &ple, err)) {
+        std::fprintf(stderr, "enable_split: %s\n", err.c_str());
+        return 1;
+    }
     std::unique_ptr<MtpEngine> mtp_eng;
     if (mtp_mod.loaded()) {
         mtp_eng.reset(new MtpEngine);
-        if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err)) {
+        if (!mtp_eng->init(split ? model2 : model, mtp_mod, o.max_tokens, eo.max_ctx, mtp_dev, err)) {
             std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
             return 1;
         }
@@ -611,6 +663,7 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         int first_tok = 0;
         std::vector<float> h_last_r39;
+        cudaSetDevice(mtp_dev);
         if (!prefill_prompt_with_mtp(eng, mtp_eng.get(), ids.data(), static_cast<int>(ids.size()), o.max_tokens,
                                      spans.empty() ? nullptr : spans.data(), spans.size(), first_tok, h_last_r39, model.cfg.hcD(), err)) {
             std::fprintf(stderr, "prefill: %s\n", err.c_str());
@@ -625,6 +678,7 @@ int main(int argc, char** argv) {
         if (o.gen > 0) {
             if (mtp_eng) {
                 float* d_r39 = nullptr;
+                cudaSetDevice(mtp_dev);
                 cudaMalloc(reinterpret_cast<void**>(&d_r39), h_last_r39.size() * sizeof(float));
                 cudaMemcpy(d_r39, h_last_r39.data(), h_last_r39.size() * sizeof(float), cudaMemcpyHostToDevice);
                 const bool ok = mtp_eng->generate_greedy(eng, first_tok, d_r39, o.gen, o.mtp_steps, out, ms, err, ids.data(), static_cast<int>(ids.size()));

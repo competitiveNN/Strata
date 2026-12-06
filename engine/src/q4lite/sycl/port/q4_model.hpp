@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -92,6 +94,9 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    int layer_lo = 0;                // 2-GPU layer split: load only the layers [layer_lo, layer_hi)
+    int layer_hi = -1;               // -1 = every layer
+    bool load_embed = false;         // keep embed_tokens even when this copy does not start at layer 0 (the MTP drafter needs it)
 };
 
 class GpuModel {
@@ -120,6 +125,7 @@ public:
 
     uint64_t trunk_bytes = 0, expert_bytes = 0;
     double load_seconds = 0;
+    int layer_lo = 0, layer_hi = 0;  // the layer range this copy holds
     std::string report() const;
 
 private:
