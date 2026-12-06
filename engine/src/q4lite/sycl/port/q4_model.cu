@@ -394,11 +394,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     std::vector<DevMat*> mats;
-#if defined(STRATA_USE_SYCL)
-    auto add = [&](DevMat& m) { if (m.p && (m.code == 8 || m.code == 6) && m.cols % 64 == 0) mats.push_back(&m); };
-#else
+    // Only S8_K (code 8) is packed: S6_K (code 6) decodes as q - 31.5, but the int8
+    // repack can only represent q - 32, a 0.5/weight bias. CUDA packs code 8 only too.
     auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
-#endif
     add(head);
     add(mixer.down); add(mixer.up);
     for (Layer& L : layers) {

@@ -382,6 +382,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--split N --device2 D] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] MODE\n");
         return 2;
     }
+    if (o.tp != 0 && o.tp != 2) { std::fprintf(stderr, "--tp must be 0 or 2\n"); return 2; }
+    if (o.tp >= 2 && o.split >= 1) { std::fprintf(stderr, "--tp and --split are mutually exclusive\n"); return 2; }
+    if ((o.tp >= 2 || o.split >= 1) && o.device2 == o.device) { std::fprintf(stderr, "--device2 must differ from --device\n"); return 2; }
 
     std::string err;
     Q4File f;
@@ -422,9 +425,9 @@ int main(int argc, char** argv) {
     if (const char* eh = std::getenv("STRATA_Q4_EMBED_HOST")) lo.embed_on_host = eh[0] != '0';
     if (const char* le = std::getenv("STRATA_Q4_LOAD_EXPERTS")) lo.load_experts = le[0] != '0';
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    // The SYCL packed-S8 GEMV path is not bit-exact (see docs/QWEN4_35B_B580_RESULTS.md) and only
-    // duplicates the weights in VRAM, so it is opt-in via STRATA_Q4_PACK_FORCE=1.
-    if (std::getenv("STRATA_Q4_PACK_FORCE") && !tp && !std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
+    // Packed S8 is bit-exact after S6_K is excluded, but it duplicates the trunk in VRAM
+    // and is not faster on B580, so it stays opt-in via STRATA_Q4_PACK_FORCE=1.
+    if (std::getenv("STRATA_Q4_PACK_FORCE") && !std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
         std::fprintf(stderr, "pack: %s\n", err.c_str());
         return 1;
     }
@@ -449,7 +452,7 @@ int main(int argc, char** argv) {
             lo2.load_embed = !o.mtp_path.empty();   // the MTP drafter runs on stage 1 and needs the embeddings
         }
         if (!model2.load(f, lo2, err)) { std::fprintf(stderr, "load2: %s\n", err.c_str()); return 1; }
-        if (std::getenv("STRATA_Q4_PACK_FORCE") && !tp && !std::getenv("STRATA_Q4_NO_PACK") && !model2.build_packed_s8(2ull << 30, err)) {
+        if (std::getenv("STRATA_Q4_PACK_FORCE") && !std::getenv("STRATA_Q4_NO_PACK") && !model2.build_packed_s8(2ull << 30, err)) {
             std::fprintf(stderr, "pack2: %s\n", err.c_str());
             return 1;
         }
