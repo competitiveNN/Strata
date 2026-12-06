@@ -97,6 +97,8 @@ struct LoadOptions {
     int layer_lo = 0;                // 2-GPU layer split: load only the layers [layer_lo, layer_hi)
     int layer_hi = -1;               // -1 = every layer
     bool load_embed = false;         // keep embed_tokens even when this copy does not start at layer 0 (the MTP drafter needs it)
+    int expert_lo = 0;               // tensor/expert parallel: load only the routed experts [expert_lo, expert_hi) of every layer
+    int expert_hi = -1;              // -1 = every expert
 };
 
 class GpuModel {

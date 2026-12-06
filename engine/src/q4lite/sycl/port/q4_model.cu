@@ -228,8 +228,10 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     {
         const int lo = std::max(0, opt.layer_lo);
         const int hi = opt.layer_hi < 0 ? cfg.n_layers : std::min(opt.layer_hi, cfg.n_layers);
+        const int elo = std::max(0, opt.expert_lo);
+        const int ehi = opt.expert_hi < 0 ? cfg.n_exp : std::min(opt.expert_hi, cfg.n_exp);
         for (int il = lo; il < hi; ++il)
-            for (int eid = 0; eid < cfg.n_exp; ++eid)
+            for (int eid = elo; eid < ehi; ++eid)
                 exp_bytes += f.expert(il, eid).body_bytes;
     }
     const uint64_t need = arena_size_ + (opt.load_experts ? exp_bytes : 0) + opt.reserve_bytes;
@@ -277,6 +279,8 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         order.reserve(n);
         const int lo = std::max(0, opt.layer_lo);
         const int hi = opt.layer_hi < 0 ? cfg.n_layers : std::min(opt.layer_hi, cfg.n_layers);
+        const int elo = std::max(0, opt.expert_lo);
+        const int ehi = opt.expert_hi < 0 ? cfg.n_exp : std::min(opt.expert_hi, cfg.n_exp);
         for (int il = 0; il < cfg.n_layers; ++il) {
             for (int eid = 0; eid < cfg.n_exp; ++eid) {
                 const auto& en = f.expert(il, eid);
@@ -294,10 +298,14 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
             }
         }
         order.erase(std::remove_if(order.begin(), order.end(),
-                                   [&](const ExpLoc& e) { const int il = static_cast<int>(e.k / static_cast<size_t>(cfg.n_exp)); return il < lo || il >= hi; }),
+                                   [&](const ExpLoc& e) {
+                                       const int il = static_cast<int>(e.k / static_cast<size_t>(cfg.n_exp));
+                                       const int eid = static_cast<int>(e.k % static_cast<size_t>(cfg.n_exp));
+                                       return il < lo || il >= hi || eid < elo || eid >= ehi;
+                                   }),
                     order.end());
         const uint64_t s4_base = f.section_offset(4);
-        const bool partial = (lo != 0 || hi != cfg.n_layers);
+        const bool partial = (lo != 0 || hi != cfg.n_layers || elo != 0 || ehi != cfg.n_exp);
         if (partial) {
             // Layer split: owned experts are non-contiguous in the expert-major section, so a chunk
             // span would still bridge the whole section. Allocate one USM buffer per owned expert so

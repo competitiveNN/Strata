@@ -233,6 +233,49 @@ bool Q4Engine::enable_split(GpuModel& model2, int device2, int split, strata::ke
     return true;
 }
 
+bool Q4Engine::enable_tp(GpuModel& model2, int device2, strata::kernels::PleTable* ple, std::string& err) {
+    if (!m_ || m2_ || &model2 == m_) { err = "enable_tp: model2 must be a distinct full copy"; return false; }
+    if (opt.loop_passes >= 2) { err = "enable_tp: loop adapter not supported with TP"; return false; }
+    p2_.reset(new Impl);
+    m2_ = &model2;
+    dev2_ = device2;
+    split_ = -1;
+    tp_ = true;
+    pos2_ = 0;
+    EngineOptions o2 = opt;
+    o2.device = device2;
+    o2.loop_passes = 0;
+    if (!cu_ok(cudaSetDevice(device2), "cudaSetDevice", err)) return false;
+    if (!init_impl(*p2_, model2, o2, ple, nullptr, err)) return false;
+    const size_t cap = 2ull * static_cast<size_t>(opt.max_tokens) * static_cast<size_t>(m_->cfg.top_k) * static_cast<size_t>(m_->cfg.D);
+    if (cudaMallocHost(reinterpret_cast<void**>(&tp_stage_), cap * sizeof(float)) != cudaSuccess) {
+        err = "tp staging alloc failed";
+        return false;
+    }
+    reset();
+    return true;
+}
+
+// Host-staged all-reduce of the per-MoE routed expert slots (N x top_k x D) across the two devices (no P2P).
+// The caller drains both streams first, so the measured time is pure PCIe transfer.
+bool Q4Engine::tp_allreduce(float* d0, float* d1, size_t nf, cudaStream_t, cudaStream_t, std::string& err) {
+    const size_t bytes = nf * sizeof(float);
+    float* h0 = tp_stage_;
+    float* h1 = tp_stage_ + nf;
+    // Host-staged copies on the default queues only (proven pattern, like the layer split).
+    if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+    if (!cu_ok(cudaMemcpy(h0, d0, bytes, cudaMemcpyDeviceToHost), "tp D2H0", err)) return false;
+    if (!cu_ok(cudaSetDevice(dev2_), "cudaSetDevice", err)) return false;
+    if (!cu_ok(cudaMemcpy(h1, d1, bytes, cudaMemcpyDeviceToHost), "tp D2H1", err)) return false;
+    for (size_t i = 0; i < nf; ++i) h0[i] += h1[i];
+    if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+    if (!cu_ok(cudaMemcpy(d0, h0, bytes, cudaMemcpyHostToDevice), "tp H2D0", err)) return false;
+    if (!cu_ok(cudaSetDevice(dev2_), "cudaSetDevice", err)) return false;
+    if (!cu_ok(cudaMemcpy(d1, h0, bytes, cudaMemcpyHostToDevice), "tp H2D1", err)) return false;
+    if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+    return true;
+}
+
 void Q4Engine::destroy() {
     if (p2_) {
         Impl& J = *p2_;
@@ -254,6 +297,8 @@ void Q4Engine::destroy() {
         m2_ = nullptr;
     }
     if (split_stage_) { cudaFreeHost(split_stage_); split_stage_ = nullptr; }
+    if (tp_stage_) { cudaFreeHost(tp_stage_); tp_stage_ = nullptr; }
+    tp_ = false;
     if (!p_) return;
     Impl& I = *p_;
     clear_mrope_table();
@@ -407,12 +452,12 @@ bool Q4Engine::rollback(int n_keep, std::string& err) {
 
 bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err) {
     const size_t HD = m_->cfg.hcD();
-    Impl& I = p2_ ? *p2_ : *p_;
+    Impl& I = (tp_ || !p2_) ? *p_ : *p2_;
     out.resize(static_cast<size_t>(rows) * HD);
     return cu_ok(cudaMemcpy(out.data(), I.h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
-const float* Q4Engine::device_last_streams() const { return p2_ ? p2_->h : p_->h; }
+const float* Q4Engine::device_last_streams() const { return (tp_ || !p2_) ? p_->h : p2_->h; }
 
 bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err) {
     return forward_impl(ids, N, nullptr, 0, 0, n_logits, logits, nullptr, err);
@@ -450,11 +495,11 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
         cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
     };
 
-    auto run_layer = [&](const GpuModel& m, Impl& I, cudaStream_t s, int pos, int il, int pass, const LoopLoraPair* lora, const float* d_omega) -> bool {
+    auto run_layer = [&](const GpuModel& m, Impl& I, cudaStream_t s, int pos, int il, int pass, const LoopLoraPair* lora, const float* d_omega, bool tp_pre, bool skip_attn = false) -> bool {
         const Layer& Ly = m.layers[il];
         if (pass == 0 && opt.capture) capture(I, s, il, "h_in", I.h, HD);
 
-        if (pass == 0 && Ly.ple.present && I.ple) {
+        if (!skip_attn && pass == 0 && Ly.ple.present && I.ple) {
             if (use_q8) {
                 L::quant_q8(I.ple_emb, I.q8_hd, N, c.ple_dim, true, s);
                 gemv_dense(Ly.ple.key, I.q8_hd, true, N, I.ple_key, HD, s);
@@ -474,6 +519,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
         }
 
         for (int sub = 0; sub < 2; ++sub) {
+            if (skip_attn && sub == 0) continue;
             const HcWeights& hw = sub == 0 ? Ly.hc_attn : Ly.hc_mlp;
             const bool fuse_rot = !opt.capture;
             if (fuse_rot) {
@@ -526,6 +572,11 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 const MoeLayer& e = Ly.moe;
                 gpu::gemv2_f32(e.gate, c.n_exp, I.rlog, e.sh_gate_w, 1, I.sg, D, I.x, N, s);
                 gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
+                if (tp_pre) {
+                    // TP: the routed experts are sharded, so a pair whose expert lives on the peer
+                    // device is never written; zero the slots so the all-reduce sums them as 0.
+                    if (!cu_ok(cudaMemsetAsync(I.ye, 0, static_cast<size_t>(N) * c.top_k * D * sizeof(float), s), "tp ye zero", err)) return false;
+                }
 
                 if (use_q8) {
                     if (!fuse_rot) L::quant_q8(I.x, I.q8_hd, N, D, true, s);
@@ -548,9 +599,10 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     gemv_dense(e.sh_down, I.shr, false, N, I.sh_y, D, s);
                     moe_routed(m, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
                 }
-                gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
-                if (lora) I.loop->apply_lora_mlp(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
-                if (pass == 0 && opt.capture) {
+                if (!tp_pre) {
+                    gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
+                    if (lora) I.loop->apply_lora_mlp(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
+                    if (pass == 0 && opt.capture) {
                     capture(I, s, il, "moe_y", I.y, D);
                     cudaStreamSynchronize(s);
                     std::vector<int> ri(static_cast<size_t>(N) * c.top_k);
@@ -560,11 +612,25 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     std::vector<float> rf(ri.begin(), ri.end());
                     cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
                     cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
+                    }
                 }
             }
-            gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
-            if (pass == 0 && opt.capture) capture(I, s, il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
+            if (sub == 0 || !tp_pre) {
+                gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
+                if (pass == 0 && opt.capture) capture(I, s, il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
+            }
         }
+        return true;
+    };
+
+    // TP post: the MoE merge + hc_inject that run_layer(tp_pre=true) deferred (after the all-reduce).
+    auto run_layer_post = [&](Impl& I, cudaStream_t s, int il, int pass) -> bool {
+        const Q4Cfg& c = m_->cfg;
+        const int D = c.D, HD = c.hcD();
+        gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
+        if (pass == 0 && opt.capture) capture(I, s, il, "moe_y", I.y, D);
+        gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
+        if (pass == 0 && opt.capture) capture(I, s, il, "h_out", I.h, HD);
         return true;
     };
 
@@ -604,7 +670,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
         }
 
         for (int il = begin; il < end; ++il) {
-            if (!run_layer(m, I, s, pos, il, 0, nullptr, nullptr)) return false;
+            if (!run_layer(m, I, s, pos, il, 0, nullptr, nullptr, false)) return false;
         }
 
         if (do_head) {
@@ -656,6 +722,113 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
         pos += N;
         return true;
     };
+
+    if (tp_ && p2_ && m2_ && !I0.loop) {
+        Impl& I1 = *p2_;
+        const size_t nf = static_cast<size_t>(N) * static_cast<size_t>(c.top_k) * static_cast<size_t>(D);
+        for (int d = 0; d < 2; ++d) {
+            Impl& I = d == 0 ? I0 : I1;
+            const GpuModel& m = d == 0 ? *m_ : *m2_;
+            if (!cu_ok(cudaSetDevice(d == 0 ? opt.device : dev2_), "cudaSetDevice", err)) return false;
+            cudaStream_t s = I.s;
+            if (I.has_ple && I.ple) {
+                I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
+                if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_pinned, err)) { err = "PLE gather: " + err; return false; }
+                if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_pinned, static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
+            }
+            if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
+            if (!m.embed.p) { err = "embed_tokens is not on the device"; return false; }
+            L::embed_s8k(m.embed.p, D, I.d_ids, N, I.x, s);
+            L::fwht128(I.x, I.xr, N, D, s);
+            gpu::hc_repeat(I.xr, N, c.hc, D, I.h, s);
+        }
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+            if (!run_layer(*m_, I0, I0.s, pos_, il, 0, nullptr, nullptr, true)) return false;
+            // broadcast I0.h -> I1.h (host-staged) so device 1 runs MoE on identical activations
+            {
+                if (!cu_ok(cudaStreamSynchronize(I0.s), "tp h sync", err)) return false;
+                const auto tb = std::chrono::steady_clock::now();
+                const size_t hb = static_cast<size_t>(N) * static_cast<size_t>(HD) * sizeof(float);
+                if (!cu_ok(cudaMemcpy(tp_stage_, I0.h, hb, cudaMemcpyDeviceToHost), "tp h D2H", err)) return false;
+                if (!cu_ok(cudaSetDevice(dev2_), "cudaSetDevice", err)) return false;
+                if (!cu_ok(cudaMemcpy(I1.h, tp_stage_, hb, cudaMemcpyHostToDevice), "tp h H2D", err)) return false;
+                if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+                tp_hb_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
+            }
+            if (!cu_ok(cudaSetDevice(dev2_), "cudaSetDevice", err)) return false;
+            if (!run_layer(*m2_, I1, I1.s, pos2_, il, 0, nullptr, nullptr, true, true)) return false;  // skip_attn
+            {
+                if (!cu_ok(cudaStreamSynchronize(I0.s), "tp ar sync0", err)) return false;
+                if (!cu_ok(cudaSetDevice(dev2_), "cudaSetDevice", err)) return false;
+                if (!cu_ok(cudaStreamSynchronize(I1.s), "tp ar sync1", err)) return false;
+                if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+                const auto ta = std::chrono::steady_clock::now();
+                if (!tp_allreduce(I0.ye, I1.ye, nf, I0.s, I1.s, err)) return false;
+                tp_ar_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
+            }
+            if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+            if (!run_layer_post(I0, I0.s, il, 0)) return false;
+            if (!cu_ok(cudaSetDevice(dev2_), "cudaSetDevice", err)) return false;
+            if (!run_layer_post(I1, I1.s, il, 0)) return false;
+            if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+        }
+        if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+        {
+            Impl& I = I0;
+            cudaStream_t s = I.s;
+            const HcWeights& hw = m_->mixer;
+            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, s);
+            if (use_q8) {
+                L::quant_q8(I.hn, I.q8_hd, N, HD, true, s);
+                gemv_dense(hw.down, I.q8_hd, true, N, I.t, c.hc_rank, s);
+                gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
+                L::quant_q8(I.t, I.q8_hd, N, c.hc_rank, true, s);
+                gemv_dense(hw.up, I.q8_hd, true, N, I.u, HD, s);
+            } else {
+                L::fwht128(I.hn, I.rot, N, HD, s);
+                gemv_dense(hw.down, I.rot, false, N, I.t, c.hc_rank, s);
+                gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, s);
+                L::fwht128(I.t, I.trot, N, c.hc_rank, s);
+                gemv_dense(hw.up, I.trot, false, N, I.u, HD, s);
+            }
+            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
+            if (n_logits > 0) {
+                const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
+                if (use_q8) {
+                    L::quant_q8(xl, I.q8_hd, n_logits, D, true, s);
+                    gemv_dense(m_->head, I.q8_hd, true, n_logits, I.lg, c.V, s);
+                } else {
+                    L::fwht128(xl, I.xlast, n_logits, D, s);
+                    gemv_dense(m_->head, I.xlast, false, n_logits, I.lg, c.V, s);
+                }
+                if (top1_out) {
+                    top1_out->resize(static_cast<size_t>(n_logits));
+                    gpu::argmax_rows(I.lg, n_logits, c.V, I.d_top1, s);
+                    if (!cu_ok(cudaMemcpyAsync(top1_out->data(), I.d_top1, static_cast<size_t>(n_logits) * sizeof(int), cudaMemcpyDeviceToHost, s), "top1 D2H", err)) return false;
+                }
+                if (logits) {
+                    logits->resize(static_cast<size_t>(n_logits) * c.V);
+                    if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+                }
+            }
+            if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+        }
+        if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+        for (int d = 0; d < 2; ++d) {
+            Impl& I = d == 0 ? I0 : I1;
+            for (int i = 0; i < N; ++i) {
+                I.ple_ctx[0] = I.ple_ctx[1];
+                I.ple_ctx[1] = ids[i];
+                if (ids[i] == LoopAdapter::kThinkCloseId) I.after_think = true;
+            }
+        }
+        pos_ += N;
+        pos2_ += N;
+        ++tp_n_;
+        last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
 
     if (split_ < 0 || !p2_ || !m2_ || I0.loop) {
         if (!run_range(*m_, I0, opt.device, pos_, 0, c.n_layers, true, true)) return false;

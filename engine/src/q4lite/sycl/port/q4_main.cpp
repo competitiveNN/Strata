@@ -31,6 +31,10 @@
 
 using namespace strata::q4lite;
 
+namespace strata::q4lite {
+int q4_pcie_bench(int dev0, int dev1, size_t bytes, int iters);
+}
+
 namespace {
 
 struct Opts {
@@ -40,6 +44,8 @@ struct Opts {
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
     int mtp_steps = 2, loop_passes = -1;
     int device2 = 1, split = -1;  // 2-GPU layer split: stage 1 on device2 runs layers [split, n_layers)
+    int tp = 0;                   // 2-way tensor/expert parallel (both devices run every layer, experts sharded)
+    int pcie_mib = 0, pcie_iters = 20;  // --pcie-bench: measure the cross-device link (MiB per transfer)
     bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
     bool act_q8 = false, mtp_check = false, vision_check = false;
 };
@@ -74,6 +80,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--device2") o.device2 = std::atoi(next());
         else if (a == "--split") o.split = std::atoi(next());
+        else if (a == "--tp") o.tp = std::atoi(next());
+        else if (a == "--pcie-bench") {
+            o.pcie_mib = std::atoi(next());
+            if (i + 1 < argc && argv[i + 1][0] != '-') o.pcie_iters = std::atoi(next());
+        }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--act-q8") {
             if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) o.act_q8 = std::atoi(next()) != 0;
@@ -346,6 +357,7 @@ bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int 
         }
         if (last) {
             d_last_r39_save.resize(static_cast<size_t>(hcD));
+            cudaSetDevice(eng.last_stream_device());
             cudaMemcpy(d_last_r39_save.data(), eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD, static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToHost);
         }
         done += n;
@@ -365,6 +377,7 @@ int main(int argc, char** argv) {
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
+    if (o.pcie_mib > 0) return q4_pcie_bench(o.device, o.device2, static_cast<size_t>(o.pcie_mib) << 20, o.pcie_iters);
     if (o.model.empty()) {
         std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--split N --device2 D] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] MODE\n");
         return 2;
@@ -400,34 +413,47 @@ int main(int argc, char** argv) {
 
     GpuModel model;
     LoadOptions lo;
+    const bool tp = o.tp >= 2;
     lo.device = o.device;
     lo.reserve_bytes = 1536ull << 20;
     lo.layer_hi = o.split >= 1 ? o.split : -1;   // stage 0 holds the layers [0, split) + the embeddings
+    if (o.tp >= 2) lo.expert_hi = f.cfg().n_exp / 2;   // TP: this device owns the first half of the routed experts
     if (const char* rv = std::getenv("STRATA_Q4_RESERVE_MIB")) lo.reserve_bytes = (uint64_t)std::atoll(rv) << 20;
     if (const char* eh = std::getenv("STRATA_Q4_EMBED_HOST")) lo.embed_on_host = eh[0] != '0';
     if (const char* le = std::getenv("STRATA_Q4_LOAD_EXPERTS")) lo.load_experts = le[0] != '0';
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
+    // The SYCL packed-S8 GEMV path is not bit-exact (see docs/QWEN4_35B_B580_RESULTS.md) and only
+    // duplicates the weights in VRAM, so it is opt-in via STRATA_Q4_PACK_FORCE=1.
+    if (std::getenv("STRATA_Q4_PACK_FORCE") && !tp && !std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
         std::fprintf(stderr, "pack: %s\n", err.c_str());
         return 1;
     }
     std::printf("%s, packed S8 %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
 
-    // Second full model copy on device2 for the 2-GPU layer split (stage 1).
+    // Second full model copy on device2 for the 2-GPU layer split (stage 1) or the TP peer.
     GpuModel model2;
     const bool split = o.split >= 1;
-    if (split) {
+    if (split || tp) {
         LoadOptions lo2 = lo;
         lo2.device = o.device2;
-        lo2.layer_lo = o.split;      // stage 1 holds the layers [split, n_layers) + the head
-        lo2.layer_hi = -1;
-        lo2.load_embed = !o.mtp_path.empty();   // the MTP drafter runs on stage 1 and needs the embeddings
+        if (tp) {
+            // TP peer: every layer (the trunk is replicated), the other half of the routed experts.
+            lo2.layer_lo = 0;
+            lo2.layer_hi = -1;
+            lo2.expert_lo = f.cfg().n_exp / 2;
+            lo2.expert_hi = f.cfg().n_exp;
+            lo2.load_embed = true;
+        } else {
+            lo2.layer_lo = o.split;      // stage 1 holds the layers [split, n_layers) + the head
+            lo2.layer_hi = -1;
+            lo2.load_embed = !o.mtp_path.empty();   // the MTP drafter runs on stage 1 and needs the embeddings
+        }
         if (!model2.load(f, lo2, err)) { std::fprintf(stderr, "load2: %s\n", err.c_str()); return 1; }
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !model2.build_packed_s8(2ull << 30, err)) {
+        if (std::getenv("STRATA_Q4_PACK_FORCE") && !tp && !std::getenv("STRATA_Q4_NO_PACK") && !model2.build_packed_s8(2ull << 30, err)) {
             std::fprintf(stderr, "pack2: %s\n", err.c_str());
             return 1;
         }
-        std::printf("stage1 model on device %d, packed S8 %.2f GiB\n", o.device2, model2.packed_bytes / 1073741824.0);
+        std::printf("%s model on device %d, packed S8 %.2f GiB\n", tp ? "tp peer" : "stage1", o.device2, model2.packed_bytes / 1073741824.0);
         cudaSetDevice(o.device2);
         size_t f2 = 0, t2 = 0;
         cudaMemGetInfo(&f2, &t2);
@@ -492,7 +518,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "engine: %s\n", err.c_str());
             return 1;
         }
-        if (split && !eng.enable_split(model2, o.device2, o.split, o.ple.empty() ? nullptr : &ple, err)) {
+        if (tp && !eng.enable_tp(model2, o.device2, o.ple.empty() ? nullptr : &ple, err)) {
+            std::fprintf(stderr, "enable_tp: %s\n", err.c_str());
+            return 1;
+        }
+        if (split && !tp && !eng.enable_split(model2, o.device2, o.split, o.ple.empty() ? nullptr : &ple, err)) {
             std::fprintf(stderr, "enable_split: %s\n", err.c_str());
             return 1;
         }
@@ -535,6 +565,7 @@ int main(int argc, char** argv) {
         cudaMalloc(reinterpret_cast<void**>(&d_r39_save), static_cast<size_t>(model.cfg.hcD()) * sizeof(float));
 
         for (int p_len : ctxs) {
+            if (tp) eng.tp_reset_timings();
             std::vector<int> prompt(static_cast<size_t>(p_len));
             for (int i = 0; i < p_len; ++i) prompt[static_cast<size_t>(i)] = 100 + (i * 131) % 30000;
 
@@ -570,6 +601,13 @@ int main(int argc, char** argv) {
                 cudaMemGetInfo(&free_b, &total_b);
                 std::printf("BENCH ctx=%d prefill_s=%.3f ppts=%.1f decode_n=%d decode_s=%.3f tps=%.2f vram_gib=%.2f\n",
                             p_len, pf_s, p_len / std::max(1e-9, pf_s), o.bench_gen - 1, dec_s, plain_tps, (total_b - free_b) / 1073741824.0);
+                if (tp) {
+                    double ar_ms = 0, hb_ms = 0; long tn = 0;
+                    eng.tp_timings(ar_ms, hb_ms, tn);
+                    const double fwd = std::max(1L, tn);
+                    std::printf("TPTIMING fwd=%ld ar_total=%.1fms hb_total=%.1fms ar/fwd=%.3fms hb/fwd=%.3fms\n",
+                                tn, ar_ms, hb_ms, ar_ms / fwd, hb_ms / fwd);
+                }
                 std::fflush(stdout);
                 continue;
             }
@@ -625,7 +663,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "engine: %s\n", err.c_str());
         return 1;
     }
-    if (split && !eng.enable_split(model2, o.device2, o.split, o.ple.empty() ? nullptr : &ple, err)) {
+    if (tp && !eng.enable_tp(model2, o.device2, o.ple.empty() ? nullptr : &ple, err)) {
+        std::fprintf(stderr, "enable_tp: %s\n", err.c_str());
+        return 1;
+    }
+    if (split && !tp && !eng.enable_split(model2, o.device2, o.split, o.ple.empty() ? nullptr : &ple, err)) {
         std::fprintf(stderr, "enable_split: %s\n", err.c_str());
         return 1;
     }

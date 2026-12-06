@@ -49,6 +49,10 @@ public:
     // model2 (a full copy on device2) runs [split, n_layers) + head. split in [1, n_layers).
     bool enable_split(GpuModel& model2, int device2, int split, strata::kernels::PleTable* ple, std::string& err);
 
+    // Enable 2-way tensor/expert parallelism: both devices run every layer; each holds half the
+    // routed experts and the per-MoE routed output is all-reduced (host-staged, no P2P) each layer.
+    bool enable_tp(GpuModel& model2, int device2, strata::kernels::PleTable* ple, std::string& err);
+
     void reset();
     int pos() const { return pos_; }
 
@@ -73,10 +77,15 @@ public:
     // Residual streams [rows][hc*D] after layer 39 of the last forward()
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     const float* device_last_streams() const;
+    int last_stream_device() const { return (split_ >= 0 && !tp_) ? dev2_ : opt.device; }
 
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }
     EngineOptions opt;
     double last_forward_ms = 0;
+
+    // TP=2 only: accumulated host-staged cross-device traffic time (ms) and forward count.
+    void tp_timings(double& ar_ms, double& hb_ms, long& n) const { ar_ms = tp_ar_ms_; hb_ms = tp_hb_ms_; n = tp_n_; }
+    void tp_reset_timings() { tp_ar_ms_ = 0; tp_hb_ms_ = 0; tp_n_ = 0; }
 
 private:
     struct Impl;
@@ -84,6 +93,7 @@ private:
     bool forward_impl(const int* ids, int N, const Q4VisionSpan* spans, size_t n_spans, int chunk_start,
                       int n_logits, std::vector<float>* logits, std::vector<int>* top1_out, std::string& err);
     bool init_impl(Impl& I, GpuModel& model, const EngineOptions& o, strata::kernels::PleTable* ple, const LoopAdapter* loop, std::string& err);
+    bool tp_allreduce(float* d0, float* d1, size_t nf, cudaStream_t s0, cudaStream_t s1, std::string& err);
 
     std::unique_ptr<Impl> p_;
     GpuModel* m_ = nullptr;
@@ -99,6 +109,11 @@ private:
     GpuModel* m2_ = nullptr;
     int pos2_ = 0;
     float* split_stage_ = nullptr;  // pinned host staging for the cross-device boundary
+    bool tp_ = false;               // 2-way tensor/expert parallel (both devices run every layer)
+    float* tp_stage_ = nullptr;     // pinned host staging for the per-MoE all-reduce (2 * N * D floats)
+    double tp_ar_ms_ = 0;           // accumulated all-reduce time (host-staged PCIe round trips)
+    double tp_hb_ms_ = 0;           // accumulated h-broadcast time
+    long tp_n_ = 0;                 // TP forwards counted
 };
 
 }  // namespace strata::q4lite
