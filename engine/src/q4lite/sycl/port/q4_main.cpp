@@ -8,6 +8,7 @@
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
 #include "q4_mtp.hpp"
+#include "q4_serve.hpp"
 #include "q4_vision.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -48,6 +49,7 @@ struct Opts {
     int pcie_mib = 0, pcie_iters = 20;  // --pcie-bench: measure the cross-device link (MiB per transfer)
     bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
     bool act_q8 = false, mtp_check = false, vision_check = false;
+    bool serve = false;
 };
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -106,6 +108,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vision-check") o.vision_check = true;
         else if (a == "--image") o.image_paths.push_back(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
+        else if (a == "--serve") o.serve = true;
         else if (a == "--info") o.info = true;
         else if (a == "--version") o.version = true;
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
@@ -684,6 +687,16 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
+    if (o.serve) {
+        port_serve::ServeCfg scfg;
+        scfg.max_ctx = o.max_ctx;
+        scfg.chunk = o.max_tokens > 0 ? o.max_tokens : 256;
+        scfg.model_base = man.model_name;
+        scfg.layers = model.cfg.n_layers;
+        scfg.vocab = V;
+        scfg.tier = man.tier.empty() ? "A" : man.tier.substr(0, 1);
+        return q4_serve(eng, scfg);
+    }
     if (!o.ids_csv.empty() || !o.image_paths.empty()) {
         std::vector<int> raw_ids = parse_ids(o.ids_csv);
         std::vector<int> ids = raw_ids;
