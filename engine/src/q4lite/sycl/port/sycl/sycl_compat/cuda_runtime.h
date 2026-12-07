@@ -133,6 +133,21 @@ inline DevState& dev_state(int i = -1) {
     }
     return *r.devs[static_cast<size_t>(i) < r.devs.size() ? i : 0];
 }
+
+// Host USM must live in ONE context spanning every GPU: a buffer bound to a
+// single device's context aborts in the Intel OpenCL driver's SVM enqueue the
+// moment any other device's queue touches it (repro: enqueue_svm.h:308).
+// Cross-device staging (tp_stage_, split_stage_) rides in here; per-device
+// queues may still use it because the context contains their device.
+inline sycl::context& host_ctx() {
+    static sycl::context* c = [] {
+        auto& r = rt();
+        std::vector<sycl::device> ds;
+        for (auto* p : r.devs) ds.push_back(p->dev);
+        return new sycl::context(ds);
+    }();
+    return *c;
+}
 inline sycl::queue& queue_of(Stream* s) { return s ? s->q : dev_state().def->q; }
 
 }  // namespace strata::sy
@@ -291,8 +306,7 @@ inline cudaError_t cudaFree(void* p) {
 }
 inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned = 0) {
     *p = nullptr;
-    auto& ds = strata::sy::dev_state();
-    cudaError_t e = strata::sy::guard([&] { *p = sycl::aligned_alloc_host(65536, n ? n : 1, ds.ctx); }, cudaErrorMemoryAllocation);
+    cudaError_t e = strata::sy::guard([&] { *p = sycl::aligned_alloc_host(65536, n ? n : 1, strata::sy::host_ctx()); }, cudaErrorMemoryAllocation);
     if (e == cudaSuccess && !*p) return strata::sy::fail(cudaErrorMemoryAllocation);
     return e;
 }
@@ -301,8 +315,7 @@ template <class T>
 inline cudaError_t cudaMallocHost(T** p, size_t n) { return cudaHostAlloc(reinterpret_cast<void**>(p), n, 0); }
 inline cudaError_t cudaFreeHost(void* p) {
     if (!p) return cudaSuccess;
-    auto& ds = strata::sy::dev_state();
-    return strata::sy::guard([&] { sycl::free(p, ds.ctx); });
+    return strata::sy::guard([&] { sycl::free(p, strata::sy::host_ctx()); });
 }
 inline cudaError_t cudaHostRegister(void*, size_t, unsigned) { return strata::sy::fail(cudaErrorNotSupported); }
 inline cudaError_t cudaHostUnregister(void*) { return cudaSuccess; }
@@ -331,9 +344,8 @@ struct StagePool {
     Slot* acquire() {
         for (auto& s : slots) if (s.p && reclaim(s)) return &s;
         if (slots.size() < 64) {
-            auto& ds = dev_state();
             slots.emplace_back();
-            slots.back().p = sycl::aligned_alloc_host(4096, kStageBlock, ds.ctx);
+            slots.back().p = sycl::aligned_alloc_host(4096, kStageBlock, host_ctx());
             if (!slots.back().p) { slots.pop_back(); return nullptr; }
             return &slots.back();
         }
