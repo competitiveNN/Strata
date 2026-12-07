@@ -55,6 +55,25 @@ def find_shards(folder: Path) -> list[Path]:
     return []
 
 
+def find_ple_shard(shards: list[Path]) -> Path:
+    """The shard that holds ``per_layer_token_embd.weight``.
+
+    Swift stores that tensor in shard 1 rather than the last shard, so scan
+    each shard's first 32 MiB instead of assuming ``shards[-1]``.
+    """
+    ple_shard = shards[-1]
+    for s in shards:
+        try:
+            with open(s, "rb") as f:
+                head = f.read(32 * 1024 * 1024)
+            if b"per_layer_token_embd.weight" in head:
+                ple_shard = s
+                break
+        except OSError:
+            continue
+    return ple_shard
+
+
 def find_single(folder: Path) -> list[Path]:
     """The one model file of a Gyro folder (a single GGUF, not a picture reader); [] when there is none or several."""
     files = [p for p in sorted(Path(folder).glob("*.gguf")) if not p.name.lower().startswith("mmproj")]
@@ -432,7 +451,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     if family != "unsloth" and not feed and (len(shards) > 1 or family == "gyro"):            # Gyro's one file holds the n-gram table too
         # Swift's n-gram table is in shard 1 (with layers 0-12), as setup.py finds it by tensor name; the last shard made the
         # engine stop with "per_layer_token_embd.weight is not in ...". The other two-file sets keep it in shard 2.
-        args += ["--ple-gguf", str(shards[0] if family == "swift" else shards[-1])]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
+        args += ["--ple-gguf", str(find_ple_shard(shards))]      # (Unsloth's 3-6 shards: the engine finds the n-gram table by its tensor name, as setup.py writes the config; it is shard 2, 3 or the last one by set)
     if backend == "metal":
         # a Mac: the Metal defaults metal/setup_mac.py writes for a model that streams from the SSD (one token per step, no draft layer, the GGUF mapped in place)
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",
